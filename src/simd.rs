@@ -20,8 +20,12 @@ impl Simd {
         Self { avx2 }
     }
 
+    pub fn supports_pair(self) -> bool {
+        self.avx2
+    }
+
     /// `out[r][..n] = relu?(a[r] · w + bias + (acc ? out[r] : 0))` for `r < m`.
-    /// `m` must be 1 or a multiple of 4; all `w.n` padded columns are written.
+    /// `m` must be 1, 2, or a positive multiple of 4; all `w.n` padded columns are written.
     #[allow(clippy::too_many_arguments)]
     pub fn gemm(
         self,
@@ -35,8 +39,40 @@ impl Simd {
         out: &mut [f32],
         ldo: usize,
     ) {
-        assert!(m == 1 || m.is_multiple_of(4));
-        assert!(a.len() >= (m - 1) * lda + w.k && out.len() >= (m - 1) * ldo + w.n);
+        self.gemm_rows::<16>(m, a, lda, w, bias, acc, relu, out, ldo);
+    }
+
+    /// Add the five complex FIR coefficients to each compact frequency row.
+    pub fn accumulate_fir(self, a: &[f32], w: &Mat, out: &mut [[f32; 10]]) {
+        assert!(w.n == 16 && out.len().is_multiple_of(4));
+        self.gemm_rows::<10>(
+            out.len(),
+            a,
+            w.k,
+            w,
+            None,
+            true,
+            false,
+            out.as_flattened_mut(),
+            10,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_rows<const WRITE: usize>(
+        self,
+        m: usize,
+        a: &[f32],
+        lda: usize,
+        w: &Mat,
+        bias: Option<&[f32]>,
+        acc: bool,
+        relu: bool,
+        out: &mut [f32],
+        ldo: usize,
+    ) {
+        assert!(m == 1 || m == 2 || (m > 0 && m.is_multiple_of(4)));
+        assert!(a.len() >= (m - 1) * lda + w.k && out.len() >= (m - 1) * ldo + w.n - (16 - WRITE));
         assert!(w.w.len() == w.k * w.n && bias.is_none_or(|b| b.len() >= w.n));
         macro_rules! run {
             ($weights:expr, $expand:expr, $half:literal) => {{
@@ -45,7 +81,7 @@ impl Simd {
                 if self.avx2 {
                     // SAFETY: CPU support checked at construction; bounds asserted above.
                     return unsafe {
-                        x86::gemm::<$half>(
+                        x86::gemm::<$half, WRITE>(
                             m,
                             a,
                             lda,
@@ -60,16 +96,24 @@ impl Simd {
                         )
                     };
                 }
+                // The packed weights for sixteen output columns are adjacent at each input.
                 for r in 0..m {
-                    for n in 0..w.n {
-                        let col = &weights[n / 16 * w.k * 16 + n % 16..];
-                        let mut sum = 0.0;
-                        for i in 0..w.k {
-                            sum += a[r * lda + i] * $expand(col[i * 16]);
+                    for (tile, packed) in weights.chunks_exact(w.k * 16).enumerate() {
+                        let mut sums = [0.0; 16];
+                        for (&input, row) in
+                            a[r * lda..][..w.k].iter().zip(packed.as_chunks::<16>().0)
+                        {
+                            for (sum, &weight) in sums.iter_mut().zip(row) {
+                                *sum += input * $expand(weight);
+                            }
                         }
-                        let o = &mut out[r * ldo + n];
-                        sum += bias.map_or(0.0, |b| b[n]) + if acc { *o } else { 0.0 };
-                        *o = if relu { sum.max(0.0) } else { sum };
+                        let start = tile * 16;
+                        for (i, mut sum) in sums.into_iter().take(WRITE).enumerate() {
+                            let n = start + i;
+                            let o = &mut out[r * ldo + n];
+                            sum += bias.map_or(0.0, |b| b[n]) + if acc { *o } else { 0.0 };
+                            *o = if relu { sum.max(0.0) } else { sum };
+                        }
                     }
                 }
             }};
@@ -118,7 +162,7 @@ mod x86 {
     /// One register tile: `R` rows x `T` 16-column tiles (R * T * 2 <= 8 accumulators).
     #[target_feature(enable = "avx2,fma,f16c")]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn tile<const R: usize, const T: usize, const HALF: bool>(
+    unsafe fn tile<const R: usize, const T: usize, const HALF: bool, const WRITE: usize>(
         k: usize,
         a: *const f32,
         lda: usize,
@@ -153,6 +197,14 @@ mod x86 {
                 for (t, s) in row.iter().enumerate() {
                     for (h, &v) in s.iter().enumerate() {
                         let o = out.add(r * ldo + t * 16 + h * 8);
+                        if WRITE == 10 && h == 1 {
+                            // The compact FIR row has two remaining lanes. Masked loads/stores
+                            // leave the following frequency (and the end of the slice) untouched.
+                            let mask = _mm256_setr_epi32(-1, -1, 0, 0, 0, 0, 0, 0);
+                            let old = _mm256_maskload_ps(o, mask);
+                            _mm256_maskstore_ps(o, mask, _mm256_add_ps(v, old));
+                            continue;
+                        }
                         let mut v = v;
                         if !bias.is_null() {
                             v = _mm256_add_ps(v, _mm256_loadu_ps(bias.add(t * 16 + h * 8)));
@@ -172,7 +224,7 @@ mod x86 {
 
     #[target_feature(enable = "avx2,fma,f16c")]
     #[allow(clippy::too_many_arguments)]
-    pub(super) unsafe fn gemm<const HALF: bool>(
+    pub(super) unsafe fn gemm<const HALF: bool, const WRITE: usize>(
         m: usize,
         a: &[f32],
         lda: usize,
@@ -193,7 +245,7 @@ mod x86 {
             if m == 1 {
                 let mut t = 0;
                 while t + 4 <= tiles {
-                    tile::<1, 4, HALF>(
+                    tile::<1, 4, HALF, WRITE>(
                         k,
                         a,
                         0,
@@ -207,7 +259,7 @@ mod x86 {
                     t += 4;
                 }
                 while t + 2 <= tiles {
-                    tile::<1, 2, HALF>(
+                    tile::<1, 2, HALF, WRITE>(
                         k,
                         a,
                         0,
@@ -221,7 +273,7 @@ mod x86 {
                     t += 2;
                 }
                 if t < tiles {
-                    tile::<1, 1, HALF>(
+                    tile::<1, 1, HALF, WRITE>(
                         k,
                         a,
                         0,
@@ -233,11 +285,40 @@ mod x86 {
                         0,
                     );
                 }
+            } else if m == 2 {
+                for t in (0..tiles).step_by(2) {
+                    let w = wp.add(t * k * 16 * bytes);
+                    if t + 1 < tiles {
+                        tile::<2, 2, HALF, WRITE>(
+                            k,
+                            a,
+                            lda,
+                            w,
+                            bias(t),
+                            acc,
+                            relu,
+                            o.add(t * 16),
+                            ldo,
+                        );
+                    } else {
+                        tile::<2, 1, HALF, WRITE>(
+                            k,
+                            a,
+                            lda,
+                            w,
+                            bias(t),
+                            acc,
+                            relu,
+                            o.add(t * 16),
+                            ldo,
+                        );
+                    }
+                }
             } else {
                 for t in 0..tiles {
                     for r in (0..m).step_by(4) {
                         let (a, o) = (a.add(r * lda), o.add(r * ldo + t * 16));
-                        tile::<4, 1, HALF>(
+                        tile::<4, 1, HALF, WRITE>(
                             k,
                             a,
                             lda,
@@ -325,5 +406,91 @@ mod x86 {
             unsafe { _mm256_storeu_ps(c.as_mut_ptr(), tanh(_mm256_loadu_ps(c.as_ptr()))) };
         }
         tail.iter_mut().for_each(|v| *v = v.tanh());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_fir_writes_only_the_first_ten_projection_lanes() {
+        #[repr(align(64))]
+        struct Aligned<T>(T);
+        const K: usize = 12;
+        let fp32 = &Box::leak(Box::new(Aligned(std::array::from_fn::<_, { K * 16 }, _>(
+            |i| (i as f32 * 0.11).sin(),
+        ))))
+        .0;
+        let fp16 = &Box::leak(Box::new(Aligned(std::array::from_fn::<_, { K * 16 }, _>(
+            |i| 0x3000 + (i as u16 % 0x100),
+        ))))
+        .0;
+        let input = std::array::from_fn::<_, { K * 8 }, _>(|i| (i as f32 * 0.087).cos());
+        for w in [Data::F32(fp32), Data::F16(fp16)] {
+            let matrix = Mat { k: K, n: 16, w };
+            for kernel in [Simd { avx2: false }, Simd::new()] {
+                let mut padded = [0.37; 8 * 16];
+                let mut compact = [[0.37; 10]; 10];
+                for _ in 0..3 {
+                    kernel.gemm(8, &input, K, &matrix, None, true, false, &mut padded, 16);
+                    kernel.accumulate_fir(&input, &matrix, &mut compact[1..9]);
+                }
+                assert_eq!(compact[0], [0.37; 10]);
+                assert_eq!(compact[9], [0.37; 10]);
+                for (a, b) in padded.chunks_exact(16).zip(&compact[1..9]) {
+                    assert!(
+                        a[..10]
+                            .iter()
+                            .zip(b)
+                            .all(|(x, y)| x.to_bits() == y.to_bits())
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn portable_tiles_match_scalar_columns_with_padded_rows() {
+        const K: usize = 13;
+        const N: usize = 32;
+        let fp32 = Box::leak(Box::new(std::array::from_fn::<_, { K * N }, _>(|i| {
+            ((i % 29) as f32 - 13.) * 0.0625
+        })));
+        let fp16 = Box::leak(Box::new(std::array::from_fn::<_, { K * N }, _>(|i| {
+            ((i * 97) % 0x7400) as u16 | if i % 5 == 0 { 0x8000 } else { 0 }
+        })));
+        let a = std::array::from_fn::<_, 64, _>(|i| (i as f32 * 0.13).sin());
+        let bias = std::array::from_fn::<_, N, _>(|i| i as f32 * -0.05);
+        for data in [Data::F32(fp32), Data::F16(fp16)] {
+            let w = Mat {
+                k: K,
+                n: N,
+                w: data,
+            };
+            for (rows, bias, acc, relu) in
+                [(1, None, false, true), (4, Some(&bias[..]), true, false)]
+            {
+                let mut output = [0.25; 140];
+                let mut expected = output;
+                for r in 0..rows {
+                    for n in 0..N {
+                        let mut sum = 0.;
+                        for k in 0..K {
+                            let offset = (n / 16 * K + k) * 16 + n % 16;
+                            let weight = match data {
+                                Data::F32(s) => s[offset],
+                                Data::F16(s) => crate::weights::expand(s[offset]),
+                            };
+                            sum += a[r * 16 + k] * weight;
+                        }
+                        sum += bias.map_or(0., |b| b[n]) + if acc { 0.25 } else { 0. };
+                        expected[r * 35 + n] = if relu { sum.max(0.) } else { sum };
+                    }
+                }
+                Simd { avx2: false }.gemm(rows, &a, 16, &w, bias, acc, relu, &mut output, 35);
+                assert_eq!(output, expected);
+            }
+        }
     }
 }

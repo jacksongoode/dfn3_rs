@@ -24,22 +24,26 @@ mod weights;
 pub use weights::{Model, ModelError, WEIGHTS_SIZE};
 
 use dsp::{BINS, Features, HOP, Stft};
-use net::{DF_ORDER, NB_DF, NB_ERB, Network};
+use net::{DF_ORDER, NB_DF, NB_ERB, Network, RecurrentStage};
 use ramp::Ramp;
 use realfft::num_complex::Complex32;
 use std::time::Duration;
 
+/// Input and output sample rate in Hz.
 pub const SAMPLE_RATE: u32 = 48_000;
 /// Samples consumed and produced per call (10 ms).
 pub const FRAME_SIZE: usize = HOP;
 /// STFT delay plus two frames of model lookahead (30 ms).
-pub const ALGORITHM_DELAY: usize = dsp::FFT - HOP + 2 * HOP;
-/// Spectra kept for deep filtering: two past, the target, and two lookahead frames.
+pub const ALGORITHM_DELAY: usize = dsp::FFT - HOP + LOOKAHEAD * HOP;
 const LOOKAHEAD: usize = 2;
+const FULL_FRAMES: usize = LOOKAHEAD + 1;
+const LOW_BAND_FRAMES: usize = DF_ORDER - LOOKAHEAD;
+const _: () = assert!(ALGORITHM_DELAY.is_multiple_of(FRAME_SIZE));
 // Drain analysis history, all DF taps and synthesis overlap before sleeping.
 const TAIL_FRAMES: usize = DF_ORDER + 1;
 const RESUME_FADE_SAMPLES: usize = 2 * FRAME_SIZE;
 
+#[derive(Clone, Copy)]
 enum State {
     Running,
     Sleeping,
@@ -52,8 +56,10 @@ pub struct Denoiser {
     stft: Stft,
     features: Features,
     net: Box<Network>,
-    spectra: [[Complex32; BINS]; DF_ORDER], // oldest first; the target is LOOKAHEAD frames old
-    enhanced: [Complex32; BINS],
+    // The target becomes synthesis scratch after its original low bins have been saved.
+    spectra: [[Complex32; BINS]; FULL_FRAMES],
+    // Original low bins of the two past frames and the target, oldest first.
+    low_history: [[Complex32; NB_DF]; LOW_BAND_FRAMES],
     gains: [f32; NB_ERB],
     coefs: [f32; NB_DF * DF_ORDER * 2],
     attenuation: Ramp,
@@ -85,8 +91,8 @@ impl Denoiser {
             stft: Stft::new(),
             features: Features::new(),
             net: Box::new(Network::new(model)),
-            spectra: [[Complex32::default(); BINS]; DF_ORDER],
-            enhanced: [Complex32::default(); BINS],
+            spectra: [[Complex32::default(); BINS]; FULL_FRAMES],
+            low_history: [[Complex32::default(); NB_DF]; LOW_BAND_FRAMES],
             gains: [0.0; NB_ERB],
             coefs: [0.0; NB_DF * DF_ORDER * 2],
             attenuation: Ramp::new(1.0),
@@ -111,11 +117,32 @@ impl Denoiser {
         self.state = State::Running;
     }
 
+    /// Copy the signal history and controls of a stream using the same model.
+    ///
+    /// Call between complete frames to split two previously identical channels.
+    /// The destination reuses its FFT plans, scratch buffers and model weights.
+    pub fn copy_stream_from(&mut self, source: &Self) {
+        self.stft.copy_history_from(&source.stft);
+        self.features.copy_history_from(&source.features);
+        self.net.copy_history_from(&source.net);
+        // Target/synthesis scratch is overwritten on the next analysis.
+        self.spectra[1..].copy_from_slice(&source.spectra[1..]);
+        self.low_history = source.low_history;
+        self.attenuation = source.attenuation;
+        self.recovery = source.recovery;
+        self.dry = source.dry;
+        self.dry_position = source.dry_position;
+        self.state = source.state;
+        self.thresholds = source.thresholds;
+        self.zero_frames = source.zero_frames;
+    }
+
     fn reset_model(&mut self) {
         self.stft.reset();
         self.features.reset();
         self.net.reset();
-        self.spectra = [[Complex32::default(); BINS]; DF_ORDER];
+        self.spectra = [[Complex32::default(); BINS]; FULL_FRAMES];
+        self.low_history = [[Complex32::default(); NB_DF]; LOW_BAND_FRAMES];
     }
 
     /// Sets `atten-lim-db` immediately, cancelling any parameter transition.
@@ -198,22 +225,43 @@ impl Denoiser {
         // Synthesis is linear: a constant mixture matches spectral attenuation.
         // Mixing aligned samples permits a truly sample-clocked transition with
         // one IFFT. The dry ring keeps moving even while the model is asleep.
-        for (&sample, enhanced) in input.iter().zip(output) {
-            let dry = std::mem::replace(&mut self.dry[self.dry_position], sample);
-            self.dry_position = (self.dry_position + 1) % ALGORITHM_DELAY;
-            let strength = self.attenuation.next();
-            let wet = if ready {
-                strength * self.recovery.next()
-            } else {
-                0.0
-            };
-            *enhanced = if wet == 0.0 {
-                dry
-            } else {
-                dry * (1.0 - wet) + *enhanced * wet
-            };
-        }
+        self.mix_dry(input, output, ready);
         lsnr
+    }
+
+    fn mix_dry(&mut self, input: &[f32; FRAME_SIZE], output: &mut [f32; FRAME_SIZE], ready: bool) {
+        let dry = &mut self.dry[self.dry_position..][..FRAME_SIZE];
+        self.dry_position = (self.dry_position + FRAME_SIZE) % ALGORITHM_DELAY;
+        let recovery = if ready {
+            self.recovery.settled()
+        } else {
+            Some(0.0)
+        };
+        if let (Some(strength), Some(recovery)) = (self.attenuation.settled(), recovery) {
+            let wet = strength * recovery;
+            if wet == 0.0 {
+                output.copy_from_slice(dry);
+            } else {
+                for (&dry, enhanced) in dry.iter().zip(output) {
+                    *enhanced = dry * (1.0 - wet) + *enhanced * wet;
+                }
+            }
+        } else {
+            for (&dry, enhanced) in dry.iter().zip(output) {
+                let strength = self.attenuation.next();
+                let wet = if ready {
+                    strength * self.recovery.next()
+                } else {
+                    0.0
+                };
+                *enhanced = if wet == 0.0 {
+                    dry
+                } else {
+                    dry * (1.0 - wet) + *enhanced * wet
+                };
+            }
+        }
+        dry.copy_from_slice(input);
     }
 
     fn process_enhanced(
@@ -221,39 +269,130 @@ impl Denoiser {
         input: &[f32; FRAME_SIZE],
         output: &mut [f32; FRAME_SIZE],
     ) -> f32 {
-        self.spectra.copy_within(1.., 0);
-        let newest = &mut self.spectra[DF_ORDER - 1];
-        self.stft.analyze(input, newest);
-        self.features.compute(newest);
+        self.analyze(input);
         let f = &self.features;
         let lsnr = self.net.encode(&f.erb, &f.re, &f.im);
-
-        let [min, max_erb, max_df] = self.thresholds;
-        let target = &self.spectra[DF_ORDER - 1 - LOOKAHEAD];
-        let mask = lsnr >= min && lsnr <= max_erb;
-        let deep_filter = mask && lsnr <= max_df;
-        if mask {
+        if self.needs_mask(lsnr) {
             self.net.erb_decode(&mut self.gains);
-            let mut bins = self.enhanced.iter_mut().zip(target);
-            for (&n, &g) in f.erb_widths.iter().zip(&self.gains) {
-                bins.by_ref().take(n).for_each(|(e, &x)| *e = x * g);
-            }
-        } else if lsnr < min {
-            self.enhanced.fill(Complex32::default());
-        } else {
-            self.enhanced.copy_from_slice(target);
         }
-        if deep_filter {
+        self.apply_mask(lsnr);
+        if self.needs_deep_filter(lsnr) {
             self.net.df_decode(&mut self.coefs);
-            for (f, e) in self.enhanced[..NB_DF].iter_mut().enumerate() {
-                let c = &self.coefs[f * DF_ORDER * 2..];
-                *e = (0..DF_ORDER).fold(Complex32::default(), |sum, o| {
-                    sum + self.spectra[o][f] * Complex32::new(c[o * 2], c[o * 2 + 1])
-                });
+            self.apply_deep_filter();
+        }
+        self.stft.synthesize(&mut self.spectra[0], output);
+        lsnr
+    }
+
+    fn analyze(&mut self, input: &[f32; FRAME_SIZE]) {
+        self.spectra.copy_within(1.., 0);
+        // Preserve the original low bins even when this frame skips the deep filter.
+        self.low_history.copy_within(1.., 0);
+        self.low_history[LOW_BAND_FRAMES - 1].copy_from_slice(&self.spectra[0][..NB_DF]);
+        let newest = &mut self.spectra[FULL_FRAMES - 1];
+        self.stft.analyze(input, newest);
+        self.features.compute(newest);
+    }
+
+    fn needs_mask(&self, snr: f32) -> bool {
+        snr >= self.thresholds[0] && snr <= self.thresholds[1]
+    }
+    fn needs_deep_filter(&self, snr: f32) -> bool {
+        self.needs_mask(snr) && snr <= self.thresholds[2]
+    }
+
+    fn apply_mask(&mut self, lsnr: f32) {
+        if self.needs_mask(lsnr) {
+            let mut bins = self.spectra[0].iter_mut();
+            for (&width, &gain) in self.features.erb_widths.iter().zip(&self.gains) {
+                bins.by_ref().take(width).for_each(|bin| *bin *= gain);
+            }
+        } else if lsnr < self.thresholds[0] {
+            self.spectra[0].fill(Complex32::default());
+        }
+    }
+
+    fn apply_deep_filter(&mut self) {
+        let [target, next, newest] = &mut self.spectra;
+        let [oldest, previous, original] = &self.low_history;
+        let taps: [&[Complex32]; DF_ORDER] =
+            [oldest, previous, original, &next[..NB_DF], &newest[..NB_DF]];
+        for (f, bin) in target[..NB_DF].iter_mut().enumerate() {
+            let c = &self.coefs[f * DF_ORDER * 2..];
+            *bin = (0..DF_ORDER).fold(Complex32::default(), |sum, o| {
+                sum + taps[o][f] * Complex32::new(c[o * 2], c[o * 2 + 1])
+            });
+        }
+    }
+
+    /// Process two independent channels. Shared matrix reads preserve separate recurrent states.
+    /// Both arguments must be distinct uninterrupted mono streams. Warm-up and sleep follow
+    /// the same sample-clocked transitions as individual calls to [`Self::process`].
+    pub fn process_pair(
+        left: &mut Self,
+        right: &mut Self,
+        inputs: &[[f32; FRAME_SIZE]; 2],
+        outputs: &mut [[f32; FRAME_SIZE]; 2],
+    ) {
+        let running = |channel: &Self, input: &[f32; FRAME_SIZE]| {
+            matches!(channel.state, State::Running)
+                && !channel.attenuation.is_zero()
+                && input.iter().any(|&v| v != 0.)
+        };
+        if !left.net.can_batch_with(&right.net)
+            || !running(left, &inputs[0])
+            || !running(right, &inputs[1])
+        {
+            left.process(&inputs[0], &mut outputs[0]);
+            right.process(&inputs[1], &mut outputs[1]);
+            return;
+        }
+        for (channel, input) in [&mut *left, &mut *right].into_iter().zip(inputs) {
+            channel.zero_frames = 0;
+            channel.analyze(input);
+            let f = &channel.features;
+            channel.net.encode_features(&f.erb, &f.re, &f.im);
+        }
+        left.net
+            .recurrent_pair(&mut right.net, RecurrentStage::Encoder);
+        let snr = [left.net.encoded_snr(), right.net.encoded_snr()];
+        if left.needs_mask(snr[0]) && right.needs_mask(snr[1]) {
+            left.net.prepare_erb();
+            right.net.prepare_erb();
+            left.net.recurrent_pair(&mut right.net, RecurrentStage::Erb);
+            left.net.finish_erb(&mut left.gains);
+            right.net.finish_erb(&mut right.gains);
+        } else {
+            for (channel, snr) in [&mut *left, &mut *right].into_iter().zip(snr) {
+                if channel.needs_mask(snr) {
+                    channel.net.erb_decode(&mut channel.gains);
+                }
             }
         }
-        self.stft.synthesize(&mut self.enhanced, output);
-        lsnr
+        left.apply_mask(snr[0]);
+        right.apply_mask(snr[1]);
+        if left.needs_deep_filter(snr[0]) && right.needs_deep_filter(snr[1]) {
+            left.net.prepare_df();
+            right.net.prepare_df();
+            left.net.recurrent_pair(&mut right.net, RecurrentStage::Df);
+            left.net.finish_df(&mut left.coefs);
+            right.net.finish_df(&mut right.coefs);
+        } else {
+            for (channel, snr) in [&mut *left, &mut *right].into_iter().zip(snr) {
+                if channel.needs_deep_filter(snr) {
+                    channel.net.df_decode(&mut channel.coefs);
+                }
+            }
+        }
+        for (((channel, snr), input), output) in
+            [left, right].into_iter().zip(snr).zip(inputs).zip(outputs)
+        {
+            if channel.needs_deep_filter(snr) {
+                channel.apply_deep_filter();
+            }
+            channel.stft.synthesize(&mut channel.spectra[0], output);
+            channel.mix_dry(input, output, true);
+        }
     }
 }
 
@@ -263,5 +402,85 @@ fn wet_mix(db: f32) -> f32 {
         1.0
     } else {
         1.0 - 10f32.powf(-db.abs() / 20.0)
+    }
+}
+
+#[cfg(all(test, feature = "embedded-model"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_deep_filter_tap_reads_original_bins_after_in_place_synthesis() {
+        let mut denoiser = Denoiser::new();
+        let mut reference = Stft::new();
+        let mut full_history = [[Complex32::default(); BINS]; DF_ORDER];
+        denoiser.gains.fill(0.25);
+        for frame in 0..4 * DF_ORDER {
+            let input = std::array::from_fn(|i| ((frame * FRAME_SIZE + i) as f32 * 0.071).sin());
+            full_history.copy_within(1.., 0);
+            reference.analyze(&input, &mut full_history[DF_ORDER - 1]);
+            denoiser.analyze(&input);
+            assert_eq!(denoiser.spectra[0], full_history[DF_ORDER - 1 - LOOKAHEAD]);
+
+            // Alternate pass-through, muting and deep filtering. Each FIR tap is selected in turn.
+            let snr = [50.0, -15.0, 0.0][frame % 3];
+            denoiser.apply_mask(snr);
+            if denoiser.needs_deep_filter(snr) {
+                let tap = frame % DF_ORDER;
+                for coefs in denoiser.coefs.chunks_exact_mut(2 * DF_ORDER) {
+                    coefs.fill(0.0);
+                    coefs[2 * tap] = 1.0;
+                }
+                denoiser.apply_deep_filter();
+                assert_eq!(denoiser.spectra[0][..NB_DF], full_history[tap][..NB_DF]);
+            }
+            denoiser
+                .stft
+                .synthesize(&mut denoiser.spectra[0], &mut [0.0; FRAME_SIZE]);
+        }
+    }
+
+    #[test]
+    fn paired_streams_match_independent_filters_through_stage_changes_and_silence() {
+        let mut pair = [Denoiser::new(), Denoiser::new()];
+        let mut reference = [Denoiser::new(), Denoiser::new()];
+        for n in 0..90 {
+            for filters in [&mut pair, &mut reference] {
+                match n {
+                    0 | 67 => {
+                        for channel in filters {
+                            channel.set_thresholds(-100., 100., 100.);
+                        }
+                    }
+                    13 => filters[1].set_thresholds(-100., 100., -100.),
+                    29 => filters[0].set_thresholds(100., 100., 100.),
+                    45 => filters[1].set_attenuation_limit_smooth(0., Duration::from_millis(15)),
+                    53 => filters[1].set_attenuation_limit_smooth(12., Duration::from_millis(25)),
+                    _ => {}
+                }
+            }
+            let input = std::array::from_fn(|ch| {
+                std::array::from_fn(|i| {
+                    let phase = (n * FRAME_SIZE + i) as f32 * [0.02, 0.057][ch];
+                    if ch == 0 && (56..69).contains(&n) {
+                        0.
+                    } else {
+                        phase.sin() * 0.25
+                    }
+                })
+            });
+            let mut actual = [[0.; FRAME_SIZE]; 2];
+            let [left, right] = &mut pair;
+            Denoiser::process_pair(left, right, &input, &mut actual);
+            for (ch, denoiser) in reference.iter_mut().enumerate() {
+                let mut expected = [0.; FRAME_SIZE];
+                denoiser.process(&input[ch], &mut expected);
+                assert_eq!(
+                    actual[ch].map(f32::to_bits),
+                    expected.map(f32::to_bits),
+                    "block {n} channel {ch}"
+                );
+            }
+        }
     }
 }

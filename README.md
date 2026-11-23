@@ -1,5 +1,7 @@
 # dfn3_rs
 
+This fork is based on [upstream 0.1.2](https://github.com/TanixLu/dfn3_rs/tree/d65d0d12227dc8076ee9ac33b4ff52b1c2e7f1bb). Orvia processes two active channels together on AVX2 CPUs to share model weight reads. It also optimizes the portable matrix kernel, reuses identical channel histories, shares scratch buffers between non-overlapping encoder and decoder stages, and mixes delayed dry audio in blocks. The five-tap deep filter keeps the original low-frequency bins while the full target spectrum is reused for synthesis. The embedded model checksum is recorded in NOTICE.
+
 A standalone Rust library for streaming speech enhancement, derived from
 [DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet) and optimized for
 48 kHz mono audio. The embedded model uses FP32 encoder matrices and FP16 decoder
@@ -76,7 +78,9 @@ to emit the delayed tail. For offline delay compensation, discard the first
 
 Build and check with `cargo build --release`, `cargo clippy --all-targets -- -D warnings`,
 and `cargo test --release`. `realfft` is the only direct dependency; FFT plans and
-scratch buffers are allocated during construction. Construct, warm up, and reset
+scratch buffers are allocated during construction. Concurrent instances share immutable
+FFT plans and the window. Each channel retains its own scratch, overlap, and five
+complex deep-filter coefficients per frequency row. Construct, warm up, and reset
 the denoiser before starting real-time processing. To warm all neural stages,
 temporarily set thresholds to -100, 100, 100, process a few low-level nonzero
 frames, reset, and restore the intended thresholds.
