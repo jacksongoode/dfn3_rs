@@ -43,7 +43,7 @@ Comparisons used upstream DeepFilterNet at revision `7b14b89`.
 | --------------------- | ---------------------- | ------------------------ |
 | `ModelKind`           | `Standard`             | `LowLatency`             |
 | Algorithmic delay     | 1,440 samples (30 ms)  | 480 samples (10 ms)      |
-| Weight file           | `dfn3_v1.bin`          | `dfn3_ll_v1.bin`         |
+| Weight file           | `dfn3.bin`             | `dfn3_ll.bin`            |
 | Weights               | 4,301,760 bytes        | 19,537,344 bytes         |
 | Time per 10 ms frame* | 0.15 ms                | 0.59 ms                  |
 
@@ -136,9 +136,9 @@ let mut denoiser = Denoiser::with_model(model);
 ```
 
 `Model::load` reads the file into memory kept for the rest of the process and
-rejects files whose size matches no model. File names carry the packed format's
-version, so the files only change, and only need downloading again, when the
-format does. `weights/` holds both files, and `scripts/pack_weights.py`
+rejects files whose size matches no model. Shipped separately, the weights only
+need downloading again when they change, not with every application update.
+`weights/` holds both files, and `scripts/pack_weights.py`
 regenerates them from upstream's ONNX exports. `Model::from_bytes` accepts
 weights already in 64-byte-aligned memory that lives for the rest of the process.
 

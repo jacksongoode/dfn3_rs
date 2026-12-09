@@ -31,12 +31,11 @@ impl ModelKind {
         FFT - HOP + self.lookahead() * HOP
     }
 
-    /// Name of the packed weight file written by `scripts/pack_weights.py`. The version changes
-    /// with the packed format, so files from older releases can stay alongside newer ones.
+    /// Name of the packed weight file in `weights/`, written by `scripts/pack_weights.py`.
     pub const fn file_name(self) -> &'static str {
         match self {
-            Self::Standard => "dfn3_v1.bin",
-            Self::LowLatency => "dfn3_ll_v1.bin",
+            Self::Standard => "dfn3.bin",
+            Self::LowLatency => "dfn3_ll.bin",
         }
     }
 
@@ -62,11 +61,11 @@ struct Aligned<T: ?Sized>(T);
 #[cfg(feature = "embedded-model")]
 #[cfg_attr(target_os = "windows", unsafe(link_section = ".dfn3"))]
 static STANDARD: Aligned<[u8; ModelKind::Standard.weights_size()]> =
-    Aligned(*include_bytes!("../weights/dfn3_v1.bin"));
+    Aligned(*include_bytes!("../weights/dfn3.bin"));
 #[cfg(feature = "embedded-model")]
 #[cfg_attr(target_os = "windows", unsafe(link_section = ".dfn3"))]
 static LOW_LATENCY: Aligned<[u8; ModelKind::LowLatency.weights_size()]> =
-    Aligned(*include_bytes!("../weights/dfn3_ll_v1.bin"));
+    Aligned(*include_bytes!("../weights/dfn3_ll.bin"));
 
 /// A validated view of packed weights, shared by any number of denoisers.
 /// External storage must remain alive for the lifetime of the process.
