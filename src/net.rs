@@ -215,8 +215,6 @@ impl Network {
         self.c0 = source.c0;
         self.pending = source.pending;
         self.c0_head = source.c0_head;
-        // The transposed convolutions can read a padding row beyond the previous stage's output.
-        self.tmp2 = source.tmp2;
     }
 
     fn grouped(
@@ -488,11 +486,11 @@ impl Network {
         pointwise(&w.up[0].1, 8, &self.tmp, &mut self.tmp2);
         // + pathway(e2) -> convt2 (upsample) -> [16][64]
         pathway(&w.up[1].0, &self.e2, &mut self.tmp2[..8 * C]);
-        depthwise_up(&self.tmp2, 8, w.up[1].1.taps, &mut self.tmp);
+        depthwise_up(&self.tmp2[..8 * C], 8, w.up[1].1.taps, &mut self.tmp);
         pointwise(&w.up[1].1, 16, &self.tmp, &mut self.tmp2);
         // + pathway(e1) -> convt1 (upsample) -> [32][64]
         pathway(&w.up[2].0, &self.e1, &mut self.tmp2[..16 * C]);
-        depthwise_up(&self.tmp2, 16, w.up[2].1.taps, &mut self.tmp);
+        depthwise_up(&self.tmp2[..16 * C], 16, w.up[2].1.taps, &mut self.tmp);
         pointwise(&w.up[2].1, 32, &self.tmp, &mut self.tmp2);
         // + pathway(e0) -> 1x3 conv to one channel -> sigmoid
         pathway(&w.path0, &self.e0, &mut self.tmp2);
