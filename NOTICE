@@ -7,12 +7,12 @@ Upstream revision: 7b14b895fe7fc42cab72b4a4c1e49c982bd6404b
 Upstream model archives: models/DeepFilterNet3_onnx.tar.gz,
 models/DeepFilterNet3_ll_onnx.tar.gz (low-latency)
 
-weights/dfn3.bin contains reordered and padded matrices and folded convolution
+weights/dfn3_v1.bin contains reordered and padded matrices and folded convolution
 weights. Matrices are IEEE binary16; biases and convolution taps remain FP32.
 SHA256:
 14b18c10aee7678dc2c715870afe0c626cba90763262e3e814e32a493fd6b3bc
 
-weights/dfn3_ll.bin packs the low-latency archive the same way. SHA256:
+weights/dfn3_ll_v1.bin packs the low-latency archive the same way. SHA256:
 cebd8db3525d8a234df04dfaf3455655802df1aa3fc9470ca60422486bb6ed3e
 
 scripts/pack_weights.py regenerates both files from the upstream archives.

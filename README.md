@@ -21,8 +21,10 @@ This is a fork of a fork:
    - Fixes the ERB decoder's transposed convolutions, which read the previous
      frame's activations instead of zero padding. Above 12 kHz the error against
      upstream's tract pipeline drops from about -30 dB to -80 dB.
-   - Adds upstream's low-latency model behind the `low-latency` feature: 10 ms
-     of delay instead of 30 ms. Its output stays within about -75 dB of tract.
+   - Adds upstream's low-latency model, chosen per denoiser at runtime: 10 ms of
+     delay instead of 30 ms. Its output stays within about -75 dB of tract.
+   - Loads weight files at runtime with `Model::load`, so applications can ship
+     the weights separately from the binary.
    - Stores every weight matrix in FP16, making inference 1.13x (standard) and
      1.2x (low-latency) faster at the same accuracy against tract.
    - Runs every inference stage by default. The previous -10/30/20 dB thresholds
@@ -37,18 +39,20 @@ Comparisons used upstream DeepFilterNet at revision `7b14b89`.
 
 ## Models
 
-|                       | Standard (default)    | Low-latency           |
-| --------------------- | --------------------- | --------------------- |
-| Cargo feature         |                       | `low-latency`         |
-| Algorithmic delay     | 1,440 samples (30 ms) | 480 samples (10 ms)   |
-| Weights               | 4,301,760 bytes       | 19,537,344 bytes      |
-| Time per 10 ms frame* | 0.15 ms               | 0.59 ms               |
+|                       | Standard               | Low-latency              |
+| --------------------- | ---------------------- | ------------------------ |
+| `ModelKind`           | `Standard`             | `LowLatency`             |
+| Algorithmic delay     | 1,440 samples (30 ms)  | 480 samples (10 ms)      |
+| Weight file           | `dfn3_v1.bin`          | `dfn3_ll_v1.bin`         |
+| Weights               | 4,301,760 bytes        | 19,537,344 bytes         |
+| Time per 10 ms frame* | 0.15 ms                | 0.59 ms                  |
 
 \* One thread of an Intel Core Ultra X7 358H, all stages running.
 
-The feature selects the model at compile time; `ALGORITHM_DELAY`, `WEIGHTS_SIZE`
-and the embedded weights follow it. x86-64 CPUs with AVX2, FMA and F16C use
-SIMD kernels; other CPUs, including Apple silicon, use a portable path.
+One build runs either model: each denoiser uses the model of the weights it is
+given, and `denoiser.delay()` reports its delay in samples. x86-64 CPUs with
+AVX2, FMA and F16C use SIMD kernels; other CPUs, including Apple silicon, use a
+portable path.
 
 ## Usage
 
@@ -61,14 +65,14 @@ denoiser.set_attenuation_limit(24.0); // Optional: keep some background noise.
 // Finite, normalized 48 kHz mono PCM in blocks of FRAME_SIZE (480) samples.
 let input = [0.0_f32; FRAME_SIZE];
 let mut output = [0.0_f32; FRAME_SIZE];
-let local_snr_db = denoiser.process(&input, &mut output); // Delayed by ALGORITHM_DELAY.
+let local_snr_db = denoiser.process(&input, &mut output); // Delayed by denoiser.delay().
 ```
 
 `process_frame(&mut frame)` works in place. Audio I/O, resampling to 48 kHz,
 buffering into 480-sample frames, channel routing, gain, and limiting are up to
 the caller; output is not clipped. To flush the end of a stream, zero-pad the
-last partial frame and process `ALGORITHM_DELAY / FRAME_SIZE` more zero frames.
-Offline, drop the first `ALGORITHM_DELAY` output samples to compensate the delay.
+last partial frame and process `delay() / FRAME_SIZE` more zero frames. Offline,
+drop the first `delay()` output samples to compensate the delay.
 
 `reset()` starts an unrelated stream and keeps the thresholds and attenuation
 target. Before real-time use, process a few low-level nonzero frames and reset,
@@ -109,21 +113,36 @@ AVX2 CPUs and otherwise falls back to two `process` calls; the results match
 processing each channel separately. `copy_stream_from(&source)` splits a channel
 off another that has been receiving the same audio, without restarting it.
 
-### External weights
+### Weights
 
-The default `embedded-model` feature compiles the weights in (on Windows, into
-the read-only `.dfn3` PE section). Without it, `Denoiser::new` and
-`Model::embedded` are unavailable: load the file produced by
-`scripts/pack_weights.py` into 64-byte-aligned memory that lives for the rest of
-the process, then pass `Model::from_bytes(bytes)?` to `Denoiser::with_model`.
-`from_bytes` checks the size against `WEIGHTS_SIZE` and the alignment; the model
-is a copyable view that any number of denoisers can share.
+The default `embedded-model` feature compiles both models in (on Windows, into
+the read-only `.dfn3` PE section). `Model::embedded(kind)` selects one, and
+`Denoiser::new()` uses the standard model.
+
+To ship the weights separately, for example in a resources package, build with
+`default-features = false` and load the files at startup:
+
+```rust
+use dfn3_rs::{Denoiser, Model, ModelKind};
+
+// Once per model and process, outside the audio callback.
+let model = Model::load(models_dir.join(ModelKind::LowLatency.file_name()))?;
+// Per channel; every denoiser shares the loaded weights.
+let mut denoiser = Denoiser::with_model(model);
+```
+
+`Model::load` reads the file into memory kept for the rest of the process and
+rejects files whose size matches no model. File names carry the packed format's
+version, so the files only change, and only need downloading again, when the
+format does. `weights/` holds both files, and `scripts/pack_weights.py`
+regenerates them from upstream's ONNX exports. `Model::from_bytes` accepts
+weights already in 64-byte-aligned memory that lives for the rest of the process.
 
 ## Building
 
 `cargo build --release`, `cargo clippy --all-targets -- -D warnings` and
-`cargo test --release`; add `--features low-latency` for the low-latency model.
-`realfft` is the only dependency.
+`cargo test --release`, which covers both models. The dependencies are `realfft`
+and `bytemuck`.
 
 ## License
 

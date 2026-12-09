@@ -2,7 +2,6 @@
 //! AVX2+FMA (plus F16C for mixed precision) is selected at construction.
 //! Other CPUs use the scalar path.
 
-use crate::net::H;
 use crate::weights::{Mat, expand};
 
 #[derive(Clone, Copy)]
@@ -104,17 +103,19 @@ impl Simd {
 
     /// GRU update with reset applied after the recurrent projection.
     /// Packed pre-activations `gi = W x + b_w`, `gh = R h + b_r` use
-    /// z (update), r (reset), n (candidate) order.
-    pub fn gru_gates(self, gi: &[f32; 3 * H], gh: &[f32; 3 * H], h: &mut [f32; H]) {
+    /// z (update), r (reset), n (candidate) order, each `h.len()` wide.
+    pub fn gru_gates(self, gi: &[f32], gh: &[f32], h: &mut [f32]) {
+        let width = h.len();
+        assert!(width.is_multiple_of(8) && gi.len() >= 3 * width && gh.len() >= 3 * width);
         #[cfg(target_arch = "x86_64")]
         if self.avx2 {
-            // SAFETY: CPU support checked at construction; fixed sizes.
+            // SAFETY: CPU support checked at construction; lengths asserted above.
             return unsafe { x86::gru_gates(gi, gh, h) };
         }
-        for j in 0..H {
+        for j in 0..width {
             let z = sigmoid(gi[j] + gh[j]);
-            let r = sigmoid(gi[H + j] + gh[H + j]);
-            let n = (gi[2 * H + j] + r * gh[2 * H + j]).tanh();
+            let r = sigmoid(gi[width + j] + gh[width + j]);
+            let n = (gi[2 * width + j] + r * gh[2 * width + j]).tanh();
             h[j] = n + z * (h[j] - n);
         }
     }
@@ -135,7 +136,6 @@ pub(crate) fn sigmoid(x: f32) -> f32 {
 
 #[cfg(target_arch = "x86_64")]
 mod x86 {
-    use crate::net::H;
     use core::arch::x86_64::*;
 
     /// One register tile: `R` rows x `T` 16-column tiles (R * T * 2 <= 8 accumulators).
@@ -339,14 +339,15 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx2,fma")]
-    pub(super) unsafe fn gru_gates(gi: &[f32; 3 * H], gh: &[f32; 3 * H], h: &mut [f32; H]) {
+    pub(super) unsafe fn gru_gates(gi: &[f32], gh: &[f32], h: &mut [f32]) {
+        let width = h.len();
         let (gi, gh, hp) = (gi.as_ptr(), gh.as_ptr(), h.as_mut_ptr());
-        for j in (0..H).step_by(8) {
+        for j in (0..width).step_by(8) {
             unsafe {
                 let ld = |p: *const f32, o: usize| _mm256_loadu_ps(p.add(o + j));
                 let z = sigmoid(_mm256_add_ps(ld(gi, 0), ld(gh, 0)));
-                let r = sigmoid(_mm256_add_ps(ld(gi, H), ld(gh, H)));
-                let n = tanh(_mm256_fmadd_ps(r, ld(gh, 2 * H), ld(gi, 2 * H)));
+                let r = sigmoid(_mm256_add_ps(ld(gi, width), ld(gh, width)));
+                let n = tanh(_mm256_fmadd_ps(r, ld(gh, 2 * width), ld(gi, 2 * width)));
                 let old = _mm256_loadu_ps(hp.add(j));
                 _mm256_storeu_ps(hp.add(j), _mm256_fmadd_ps(z, _mm256_sub_ps(old, n), n));
             }

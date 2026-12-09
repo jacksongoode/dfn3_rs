@@ -3,19 +3,56 @@
 #[cfg(not(target_endian = "little"))]
 compile_error!("dfn3_rs weights require little-endian storage");
 
-use crate::net::H;
+use crate::dsp::{FFT, HOP};
+use bytemuck::{Pod, Zeroable};
+use std::io::{Error, ErrorKind, Read};
+use std::path::Path;
 
-/// Size of the packed model, including tensor alignment padding.
-pub const WEIGHTS_SIZE: usize = if cfg!(feature = "low-latency") {
-    19_537_344
-} else {
-    4_301_760
-};
+/// The two upstream DeepFilterNet3 exports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ModelKind {
+    /// 30 ms of algorithmic delay.
+    Standard,
+    /// 10 ms of algorithmic delay and a larger network.
+    LowLatency,
+}
 
-#[cfg(all(feature = "embedded-model", not(feature = "low-latency")))]
-const EMBEDDED: &[u8; WEIGHTS_SIZE] = include_bytes!("../weights/dfn3.bin");
-#[cfg(all(feature = "embedded-model", feature = "low-latency"))]
-const EMBEDDED: &[u8; WEIGHTS_SIZE] = include_bytes!("../weights/dfn3_ll.bin");
+impl ModelKind {
+    /// Size of the packed weights, which identifies the model.
+    pub const fn weights_size(self) -> usize {
+        match self {
+            Self::Standard => 4_301_760,
+            Self::LowLatency => 19_537_344,
+        }
+    }
+
+    /// Algorithmic delay in samples: 1,440 (30 ms) or 480 (10 ms).
+    pub const fn delay(self) -> usize {
+        FFT - HOP + self.lookahead() * HOP
+    }
+
+    /// Name of the packed weight file written by `scripts/pack_weights.py`. The version changes
+    /// with the packed format, so files from older releases can stay alongside newer ones.
+    pub const fn file_name(self) -> &'static str {
+        match self {
+            Self::Standard => "dfn3_v1.bin",
+            Self::LowLatency => "dfn3_ll_v1.bin",
+        }
+    }
+
+    pub(crate) const fn lookahead(self) -> usize {
+        match self {
+            Self::Standard => 2,
+            Self::LowLatency => 0,
+        }
+    }
+
+    fn from_size(size: usize) -> Option<Self> {
+        [Self::Standard, Self::LowLatency]
+            .into_iter()
+            .find(|kind| kind.weights_size() == size)
+    }
+}
 
 #[cfg(feature = "embedded-model")]
 #[repr(C, align(64))]
@@ -24,33 +61,72 @@ struct Aligned<T: ?Sized>(T);
 // Put the bytes themselves, rather than a pointer, in a discoverable PE section.
 #[cfg(feature = "embedded-model")]
 #[cfg_attr(target_os = "windows", unsafe(link_section = ".dfn3"))]
-static BLOB: Aligned<[u8; WEIGHTS_SIZE]> = Aligned(*EMBEDDED);
+static STANDARD: Aligned<[u8; ModelKind::Standard.weights_size()]> =
+    Aligned(*include_bytes!("../weights/dfn3_v1.bin"));
+#[cfg(feature = "embedded-model")]
+#[cfg_attr(target_os = "windows", unsafe(link_section = ".dfn3"))]
+static LOW_LATENCY: Aligned<[u8; ModelKind::LowLatency.weights_size()]> =
+    Aligned(*include_bytes!("../weights/dfn3_ll_v1.bin"));
 
 /// A validated view of packed weights, shared by any number of denoisers.
 /// External storage must remain alive for the lifetime of the process.
 #[derive(Clone, Copy, Debug)]
 pub struct Model {
     bytes: &'static [u8],
+    kind: ModelKind,
 }
 
 impl Model {
-    /// Borrow the library's embedded model without allocating.
+    /// Borrow one of the library's embedded models without allocating.
     #[cfg(feature = "embedded-model")]
-    pub fn embedded() -> Self {
-        Self { bytes: &BLOB.0 }
+    pub fn embedded(kind: ModelKind) -> Self {
+        let bytes: &'static [u8] = match kind {
+            ModelKind::Standard => &STANDARD.0,
+            ModelKind::LowLatency => &LOW_LATENCY.0,
+        };
+        Self { bytes, kind }
+    }
+
+    /// Reads a packed weight file into aligned memory that lives for the rest of the process.
+    /// Load each model once, outside the audio callback, and share it between denoisers.
+    pub fn load(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        #[derive(Clone, Copy, Pod, Zeroable)]
+        #[repr(C, align(64))]
+        struct Block([u8; 64]);
+
+        let mut file = std::fs::File::open(path)?;
+        let size = usize::try_from(file.metadata()?.len()).unwrap_or(usize::MAX);
+        if ModelKind::from_size(size).is_none() {
+            return Err(Error::new(ErrorKind::InvalidData, ModelError::Size));
+        }
+        // Model sizes are multiples of 64, so the blocks hold exactly the file.
+        let mut blocks = vec![Block([0; 64]); size / 64];
+        file.read_exact(bytemuck::cast_slice_mut(&mut blocks))?;
+        let blocks: &'static [Block] = blocks.leak();
+        Self::from_bytes(bytemuck::cast_slice(blocks))
+            .map_err(|err| Error::new(ErrorKind::InvalidData, err))
     }
 
     /// Borrow external weights without allocating or copying.
     /// The bytes must use this library's packed tensor layout and little-endian
-    /// representation. Length and 64-byte base alignment are checked here.
+    /// representation. The size, which identifies the model, and the 64-byte base
+    /// alignment are checked here.
     pub fn from_bytes(bytes: &'static [u8]) -> Result<Self, ModelError> {
-        if bytes.len() != WEIGHTS_SIZE {
-            return Err(ModelError::Size);
-        }
+        let kind = ModelKind::from_size(bytes.len()).ok_or(ModelError::Size)?;
         if !(bytes.as_ptr() as usize).is_multiple_of(64) {
             return Err(ModelError::Alignment);
         }
-        Ok(Self { bytes })
+        Ok(Self { bytes, kind })
+    }
+
+    /// Which model the weights belong to.
+    pub fn kind(self) -> ModelKind {
+        self.kind
+    }
+
+    #[cfg(all(test, feature = "embedded-model"))]
+    pub(crate) fn bytes(self) -> &'static [u8] {
+        self.bytes
     }
 }
 
@@ -64,7 +140,7 @@ pub enum ModelError {
 impl std::fmt::Display for ModelError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Size => "weight blob size mismatch",
+            Self::Size => "weight blob size matches no known model",
             Self::Alignment => "weight blob must be aligned to 64 bytes",
         })
     }
@@ -131,13 +207,13 @@ impl Reader {
         Self { bytes: model.bytes }
     }
 
-    fn tensor<T>(&mut self, len: usize) -> &'static [T] {
-        let size = len * std::mem::size_of::<T>();
+    /// Validated tensors start at 64-byte boundaries, so the cast cannot fail.
+    /// scripts/pack_weights.py writes little-endian data.
+    fn tensor<T: Pod>(&mut self, len: usize) -> &'static [T] {
+        let size = len * size_of::<T>();
         let (head, rest) = self.bytes.split_at(size.next_multiple_of(64));
         self.bytes = rest;
-        // SAFETY: validated tensors start at 64-byte boundaries; T is f32 or u16,
-        // both accept every bit pattern. scripts/pack_weights.py writes little-endian data.
-        unsafe { std::slice::from_raw_parts(head.as_ptr().cast(), len) }
+        bytemuck::cast_slice(&head[..size])
     }
 
     /// Returns a padded FP32 tensor, including padding used by SIMD bias loads.
@@ -163,12 +239,13 @@ impl Reader {
         }
     }
 
-    pub fn gru(&mut self, inputs: usize) -> Gru {
+    /// A GRU whose input is as wide as its hidden state, as in every DFN3 layer.
+    pub fn gru(&mut self, h: usize) -> Gru {
         Gru {
-            w: self.mat(inputs, 3 * H),
-            r: self.mat(H, 3 * H),
-            bias_w: self.take(3 * H),
-            bias_r: self.take(3 * H),
+            w: self.mat(h, 3 * h),
+            r: self.mat(h, 3 * h),
+            bias_w: self.take(3 * h),
+            bias_r: self.take(3 * h),
         }
     }
 

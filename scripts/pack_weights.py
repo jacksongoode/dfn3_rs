@@ -1,8 +1,8 @@
 """Pack an upstream DeepFilterNet3 ONNX export into weights/dfn3*.bin.
 
 Usage: python pack_weights.py <dir with enc.onnx, erb_dec.onnx, df_dec.onnx> <out.bin>
-Requires numpy and onnx. Extract models/DeepFilterNet3_onnx.tar.gz (dfn3.bin) or
-models/DeepFilterNet3_ll_onnx.tar.gz (dfn3_ll.bin) from upstream first; NOTICE lists the
+Requires numpy and onnx. Extract models/DeepFilterNet3_onnx.tar.gz (dfn3_v1.bin) or
+models/DeepFilterNet3_ll_onnx.tar.gz (dfn3_ll_v1.bin) from upstream first; NOTICE lists the
 checksums. Tensors are resolved by graph node order, matching Weights::new in src/net.rs.
 """
 import hashlib

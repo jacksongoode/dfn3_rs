@@ -12,10 +12,9 @@ categories = ["multimedia::audio"]
 [features]
 default = ["embedded-model"]
 embedded-model = []
-# DeepFilterNet3 low-latency export: 10 ms delay, larger network.
-low-latency = []
 
 [dependencies]
+bytemuck = { version = "1.25", features = ["derive"] }
 realfft = "3.4"
 
 [profile.release]
