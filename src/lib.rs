@@ -33,6 +33,15 @@ use std::time::Duration;
 pub const SAMPLE_RATE: u32 = 48_000;
 /// Samples consumed and produced per call (10 ms).
 pub const FRAME_SIZE: usize = HOP;
+/// Largest input magnitude, 60 dB above full scale; larger samples are clamped.
+pub const INPUT_LIMIT: f32 = 1000.0;
+
+// Denoisers are moved to audio threads.
+const _: () = {
+    const fn send<T: Send>() {}
+    send::<Denoiser>();
+};
+
 // Buffers are sized for the standard model, which has the longer lookahead and delay.
 const MAX_LOOKAHEAD: usize = ModelKind::Standard.lookahead();
 const MAX_DELAY: usize = ModelKind::Standard.delay();
@@ -49,8 +58,11 @@ enum State {
     Warming { remaining: usize },
 }
 
-/// One independent mono stream. Input must be finite, normalized PCM.
+/// One independent mono stream of normalized PCM.
 /// Construct outside the audio callback; use one instance per channel.
+///
+/// Non-finite input samples are treated as silence and samples are clamped to
+/// ±[`INPUT_LIMIT`], so corrupt input cannot leave the model in a broken state.
 pub struct Denoiser {
     kind: ModelKind,
     stft: Stft,
@@ -129,7 +141,7 @@ impl Denoiser {
     /// Call between complete frames to split two previously identical channels.
     /// The destination reuses its FFT plans, scratch buffers and model weights.
     pub fn copy_stream_from(&mut self, source: &Self) {
-        debug_assert_eq!(self.kind, source.kind, "streams must use the same model");
+        assert_eq!(self.kind, source.kind, "streams must use the same model");
         self.stft.copy_history_from(&source.stft);
         self.features.copy_history_from(&source.features);
         self.net.copy_history_from(&source.net);
@@ -159,10 +171,12 @@ impl Denoiser {
     /// uses the new limit. Audio delay remains fixed, including at zero dB.
     /// This setter performs no allocations, locks or I/O.
     ///
-    /// Pass finite dB values: 0 gives delayed dry audio, larger magnitudes give
-    /// stronger suppression, and 100 or more disables the limit (the default).
+    /// 0 dB gives delayed dry audio, larger magnitudes give stronger suppression,
+    /// and 100 or more disables the limit (the default). NaN is ignored.
     pub fn set_attenuation_limit(&mut self, db: f32) {
-        self.attenuation.reset(wet_mix(db));
+        if let Some(wet) = wet_mix(db) {
+            self.attenuation.reset(wet);
+        }
     }
 
     /// Moves to `db` with a linear, per-output-sample mixture envelope.
@@ -172,10 +186,12 @@ impl Denoiser {
     ///
     /// Stable zero dB skips inference. Resuming after bypass or drained digital
     /// silence returns delayed dry audio during one algorithmic delay of model warm-up, then
-    /// fades in over 20 ms. Parameter transitions still advance during warm-up.
+    /// fades in over 20 ms. Parameter transitions still advance during warm-up. NaN is ignored.
     pub fn set_attenuation_limit_smooth(&mut self, db: f32, duration: Duration) {
         let samples = (duration.as_secs_f64() * f64::from(SAMPLE_RATE)).ceil() as usize;
-        self.attenuation.set_target(wet_mix(db), samples);
+        if let Some(wet) = wet_mix(db) {
+            self.attenuation.set_target(wet, samples);
+        }
     }
 
     /// Local-SNR thresholds (dB) for skipping work, as in DeepFilterNet: below `min` the frame
@@ -197,6 +213,7 @@ impl Denoiser {
     /// Only exact digital silence can trigger idle skipping; quiet nonzero input
     /// still runs the model. Dry audio and parameter envelopes always advance.
     pub fn process(&mut self, input: &[f32; FRAME_SIZE], output: &mut [f32; FRAME_SIZE]) -> f32 {
+        let input = &sanitize(input);
         let silent = input.iter().all(|&sample| sample == 0.0);
         self.zero_frames = if silent {
             self.zero_frames.saturating_add(1)
@@ -349,6 +366,7 @@ impl Denoiser {
         inputs: &[[f32; FRAME_SIZE]; 2],
         outputs: &mut [[f32; FRAME_SIZE]; 2],
     ) {
+        let inputs = &inputs.each_ref().map(sanitize);
         let running = |channel: &Self, input: &[f32; FRAME_SIZE]| {
             matches!(channel.state, State::Running)
                 && !channel.attenuation.is_zero()
@@ -411,12 +429,23 @@ impl Denoiser {
     }
 }
 
-fn wet_mix(db: f32) -> f32 {
-    assert!(db.is_finite(), "attenuation limit must be finite");
-    if db.abs() >= 100.0 {
-        1.0
+fn sanitize(input: &[f32; FRAME_SIZE]) -> [f32; FRAME_SIZE] {
+    input.map(|x| {
+        if x.is_nan() {
+            0.0
+        } else {
+            x.clamp(-INPUT_LIMIT, INPUT_LIMIT)
+        }
+    })
+}
+
+fn wet_mix(db: f32) -> Option<f32> {
+    if db.is_nan() {
+        None
+    } else if db.abs() >= 100.0 {
+        Some(1.0)
     } else {
-        1.0 - 10f32.powf(-db.abs() / 20.0)
+        Some(1.0 - 10f32.powf(-db.abs() / 20.0))
     }
 }
 
@@ -458,6 +487,33 @@ mod tests {
                 denoiser
                     .stft
                     .synthesize(&mut denoiser.spectra[0], &mut [0.0; FRAME_SIZE]);
+            }
+        }
+    }
+
+    #[test]
+    fn corrupt_input_matches_its_sanitized_form() {
+        for kind in KINDS {
+            let mut corrupt = Denoiser::with_model(Model::embedded(kind));
+            let mut clean = Denoiser::with_model(Model::embedded(kind));
+            for n in 0..40 {
+                let mut input: [f32; FRAME_SIZE] =
+                    std::array::from_fn(|i| ((n * FRAME_SIZE + i) as f32 * 0.03).sin() * 0.2);
+                let mut expected_input = input;
+                if n == 10 {
+                    (input[3], expected_input[3]) = (f32::NAN, 0.0);
+                    (input[7], expected_input[7]) = (f32::INFINITY, INPUT_LIMIT);
+                    (input[9], expected_input[9]) = (-1e30, -INPUT_LIMIT);
+                }
+                let (mut actual, mut expected) = ([0.0; FRAME_SIZE], [0.0; FRAME_SIZE]);
+                corrupt.process(&input, &mut actual);
+                clean.process(&expected_input, &mut expected);
+                assert_eq!(
+                    actual.map(f32::to_bits),
+                    expected.map(f32::to_bits),
+                    "frame {n}"
+                );
+                assert!(actual.iter().all(|x| x.is_finite()), "frame {n}");
             }
         }
     }

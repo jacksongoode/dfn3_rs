@@ -158,8 +158,8 @@ mod x86 {
                 for t in 0..T {
                     let p = w.add((t * k + i) * 16);
                     let v = [
-                        _mm256_cvtph_ps(_mm_load_si128(p.cast())),
-                        _mm256_cvtph_ps(_mm_load_si128(p.add(8).cast())),
+                        _mm256_cvtph_ps(_mm_loadu_si128(p.cast())),
+                        _mm256_cvtph_ps(_mm_loadu_si128(p.add(8).cast())),
                     ];
                     for (r, row) in sum.iter_mut().enumerate() {
                         let x = _mm256_set1_ps(*a.add(r * lda + i));

@@ -62,7 +62,7 @@ use dfn3_rs::{Denoiser, FRAME_SIZE};
 let mut denoiser = Denoiser::new(); // Allocates: construct outside the audio callback.
 denoiser.set_attenuation_limit(24.0); // Optional: keep some background noise.
 
-// Finite, normalized 48 kHz mono PCM in blocks of FRAME_SIZE (480) samples.
+// Normalized 48 kHz mono PCM in blocks of FRAME_SIZE (480) samples.
 let input = [0.0_f32; FRAME_SIZE];
 let mut output = [0.0_f32; FRAME_SIZE];
 let local_snr_db = denoiser.process(&input, &mut output); // Delayed by denoiser.delay().
@@ -74,6 +74,10 @@ the caller; output is not clipped. To flush the end of a stream, zero-pad the
 last partial frame and process `delay() / FRAME_SIZE` more zero frames. Offline,
 drop the first `delay()` output samples to compensate the delay.
 
+NaN input samples are treated as silence and samples beyond ±`INPUT_LIMIT`
+(1000, 60 dB above full scale) are clamped, so corrupt input from an upstream
+stage cannot leave the model in a broken state.
+
 `reset()` starts an unrelated stream and keeps the thresholds and attenuation
 target. Before real-time use, process a few low-level nonzero frames and reset,
 so the first callback does not pay to page in the weights.
@@ -84,7 +88,7 @@ so the first callback does not pay to page in the weights.
 delayed input and 100 dB or more removes the limit (the default).
 `set_attenuation_limit_smooth(db, duration)` ramps to a new limit sample by
 sample; repeating the current target does not restart the ramp. Call either
-between frames on the processing thread with finite values. The limit mixes the
+between frames on the processing thread; NaN is ignored. The limit mixes the
 enhanced output with a sample-aligned delayed copy of the input, which matches
 upstream's spectral blend up to FFT rounding.
 

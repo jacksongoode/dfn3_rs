@@ -70,10 +70,19 @@ static LOW_LATENCY: Aligned<[u8; ModelKind::LowLatency.weights_size()]> =
 
 /// A validated view of packed weights, shared by any number of denoisers.
 /// External storage must remain alive for the lifetime of the process.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy)]
 pub struct Model {
     bytes: &'static [u8],
     kind: ModelKind,
+}
+
+impl std::fmt::Debug for Model {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Model")
+            .field("kind", &self.kind)
+            .field("bytes", &self.bytes.len())
+            .finish()
+    }
 }
 
 impl Model {
