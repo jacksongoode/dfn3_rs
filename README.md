@@ -73,12 +73,13 @@ latency is introduced. The reported local SNR is -15 dB while inference is skipp
 `process_frame(&mut frame)` provides in-place processing. Both processing APIs
 return the local SNR estimate. `reset()` starts an unrelated stream, retains
 thresholds and snaps attenuation to its configured target. `set_thresholds(min, max_erb, max_df)` controls stage skipping;
-defaults are -10, 30, and 20 dB.
+defaults are -15, 35, and 35 dB, which never skip because the local SNR lies between
+-15 and 35 dB. Skipping saves CPU but lowers enhancement quality.
 
 Audio I/O, resampling, channel routing, gain, limiting, and input buffering belong
 to the caller. Use one instance per independently enhanced channel. Output is
-not clipped. Zero-pad a partial final frame and process three more zero frames
-to emit the delayed tail. For offline delay compensation, discard the first
+not clipped. Zero-pad a partial final frame and process `ALGORITHM_DELAY / FRAME_SIZE`
+more zero frames to emit the delayed tail. For offline delay compensation, discard the first
 `ALGORITHM_DELAY` samples and retain the original input length.
 
 Build and check with `cargo build --release`, `cargo clippy --all-targets -- -D warnings`,

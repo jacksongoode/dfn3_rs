@@ -100,7 +100,7 @@ impl Denoiser {
             dry: [0.0; ALGORITHM_DELAY],
             dry_position: 0,
             state: State::Running,
-            thresholds: [-10.0, 30.0, 20.0],
+            thresholds: [-15.0, 35.0, 35.0],
             zero_frames: 0,
         }
     }
@@ -172,6 +172,8 @@ impl Denoiser {
 
     /// Local-SNR thresholds (dB) for skipping work, as in DeepFilterNet: below `min` the frame
     /// is muted, above `max_erb` it passes through, above `max_df` deep filtering is skipped.
+    /// The default, -15, 35 and 35 dB, never skips: the local SNR lies between -15 and 35.
+    /// Skipping saves CPU but lowers enhancement quality.
     pub fn set_thresholds(&mut self, min: f32, max_erb: f32, max_df: f32) {
         self.thresholds = [min, max_erb, max_df];
     }
@@ -425,7 +427,7 @@ mod tests {
             assert_eq!(denoiser.spectra[0], full_history[DF_ORDER - 1 - LOOKAHEAD]);
 
             // Alternate pass-through, muting and deep filtering. Each FIR tap is selected in turn.
-            let snr = [50.0, -15.0, 0.0][frame % 3];
+            let snr = [50.0, -20.0, 0.0][frame % 3];
             denoiser.apply_mask(snr);
             if denoiser.needs_deep_filter(snr) {
                 let tap = frame % DF_ORDER;
