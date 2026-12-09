@@ -12,6 +12,8 @@ categories = ["multimedia::audio"]
 [features]
 default = ["embedded-model"]
 embedded-model = []
+# DeepFilterNet3 low-latency export: 10 ms delay, larger network.
+low-latency = []
 
 [dependencies]
 realfft = "3.4"

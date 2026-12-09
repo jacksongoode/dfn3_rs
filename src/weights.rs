@@ -3,8 +3,19 @@
 #[cfg(not(target_endian = "little"))]
 compile_error!("dfn3_rs weights require little-endian storage");
 
+use crate::net::H;
+
 /// Size of the packed model, including tensor alignment padding.
-pub const WEIGHTS_SIZE: usize = 5_260_224;
+pub const WEIGHTS_SIZE: usize = if cfg!(feature = "low-latency") {
+    22_986_176
+} else {
+    5_260_224
+};
+
+#[cfg(all(feature = "embedded-model", not(feature = "low-latency")))]
+const EMBEDDED: &[u8; WEIGHTS_SIZE] = include_bytes!("../weights/dfn3.bin");
+#[cfg(all(feature = "embedded-model", feature = "low-latency"))]
+const EMBEDDED: &[u8; WEIGHTS_SIZE] = include_bytes!("../weights/dfn3_ll.bin");
 
 #[cfg(feature = "embedded-model")]
 #[repr(C, align(64))]
@@ -13,7 +24,7 @@ struct Aligned<T: ?Sized>(T);
 // Put the bytes themselves, rather than a pointer, in a discoverable PE section.
 #[cfg(feature = "embedded-model")]
 #[cfg_attr(target_os = "windows", unsafe(link_section = ".dfn3"))]
-static BLOB: Aligned<[u8; WEIGHTS_SIZE]> = Aligned(*include_bytes!("../weights/dfn3.bin"));
+static BLOB: Aligned<[u8; WEIGHTS_SIZE]> = Aligned(*EMBEDDED);
 
 /// A validated view of packed weights, shared by any number of denoisers.
 /// External storage must remain alive for the lifetime of the process.
@@ -187,10 +198,10 @@ impl Reader {
 
     pub fn gru(&mut self, inputs: usize) -> Gru {
         Gru {
-            w: self.mat(inputs, 768),
-            r: self.mat(256, 768),
-            bias_w: self.take(768),
-            bias_r: self.take(768),
+            w: self.mat(inputs, 3 * H),
+            r: self.mat(H, 3 * H),
+            bias_w: self.take(3 * H),
+            bias_r: self.take(3 * H),
         }
     }
 

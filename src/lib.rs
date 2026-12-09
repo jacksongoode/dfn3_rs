@@ -33,9 +33,9 @@ use std::time::Duration;
 pub const SAMPLE_RATE: u32 = 48_000;
 /// Samples consumed and produced per call (10 ms).
 pub const FRAME_SIZE: usize = HOP;
-/// STFT delay plus two frames of model lookahead (30 ms).
+/// STFT delay plus model lookahead: 30 ms, or 10 ms with the `low-latency` model.
 pub const ALGORITHM_DELAY: usize = dsp::FFT - HOP + LOOKAHEAD * HOP;
-const LOOKAHEAD: usize = 2;
+const LOOKAHEAD: usize = if cfg!(feature = "low-latency") { 0 } else { 2 };
 const FULL_FRAMES: usize = LOOKAHEAD + 1;
 const LOW_BAND_FRAMES: usize = DF_ORDER - LOOKAHEAD;
 const _: () = assert!(ALGORITHM_DELAY.is_multiple_of(FRAME_SIZE));
@@ -58,7 +58,7 @@ pub struct Denoiser {
     net: Box<Network>,
     // The target becomes synthesis scratch after its original low bins have been saved.
     spectra: [[Complex32; BINS]; FULL_FRAMES],
-    // Original low bins of the two past frames and the target, oldest first.
+    // Original low bins of the past frames and the target, oldest first.
     low_history: [[Complex32; NB_DF]; LOW_BAND_FRAMES],
     gains: [f32; NB_ERB],
     coefs: [f32; NB_DF * DF_ORDER * 2],
@@ -163,7 +163,7 @@ impl Denoiser {
     /// start at the current mix. No allocation, locking or model rebuild occurs.
     ///
     /// Stable zero dB skips inference. Resuming after bypass or drained digital
-    /// silence returns delayed dry audio during 30 ms of model warm-up, then
+    /// silence returns delayed dry audio during one algorithmic delay of model warm-up, then
     /// fades in over 20 ms. Parameter transitions still advance during warm-up.
     pub fn set_attenuation_limit_smooth(&mut self, db: f32, duration: Duration) {
         let samples = (duration.as_secs_f64() * f64::from(SAMPLE_RATE)).ceil() as usize;
@@ -286,12 +286,12 @@ impl Denoiser {
 
     fn analyze(&mut self, input: &[f32; FRAME_SIZE]) {
         self.spectra.copy_within(1.., 0);
-        // Preserve the original low bins even when this frame skips the deep filter.
-        self.low_history.copy_within(1.., 0);
-        self.low_history[LOW_BAND_FRAMES - 1].copy_from_slice(&self.spectra[0][..NB_DF]);
         let newest = &mut self.spectra[FULL_FRAMES - 1];
         self.stft.analyze(input, newest);
         self.features.compute(newest);
+        // Preserve the original low bins even when this frame skips the deep filter.
+        self.low_history.copy_within(1.., 0);
+        self.low_history[LOW_BAND_FRAMES - 1].copy_from_slice(&self.spectra[0][..NB_DF]);
     }
 
     fn needs_mask(&self, snr: f32) -> bool {
@@ -313,10 +313,12 @@ impl Denoiser {
     }
 
     fn apply_deep_filter(&mut self) {
-        let [target, next, newest] = &mut self.spectra;
-        let [oldest, previous, original] = &self.low_history;
+        let [target, ahead @ ..] = &mut self.spectra;
         let taps: [&[Complex32]; DF_ORDER] =
-            [oldest, previous, original, &next[..NB_DF], &newest[..NB_DF]];
+            std::array::from_fn(|o| match o.checked_sub(LOW_BAND_FRAMES) {
+                Some(a) => &ahead[a][..NB_DF],
+                None => &self.low_history[o][..],
+            });
         for (f, bin) in target[..NB_DF].iter_mut().enumerate() {
             let c = &self.coefs[f * DF_ORDER * 2..];
             *bin = (0..DF_ORDER).fold(Complex32::default(), |sum, o| {

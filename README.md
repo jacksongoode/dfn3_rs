@@ -39,6 +39,11 @@ available only with `embedded-model` enabled.
 
 On Windows, the embedded weights are stored in the read-only `.dfn3` PE section.
 
+The `low-latency` feature selects upstream's DeepFilterNet3 low-latency export
+instead: no model lookahead, so the algorithmic delay is 480 samples (10 ms).
+Its network is larger (512-wide GRUs, three DF decoder layers) and its weights
+are 22,986,176 bytes. `WEIGHTS_SIZE` and the embedded blob follow the feature.
+
 `set_attenuation_limit(db)` is the runtime `atten-lim-db` control. Zero gives
 delayed dry audio; larger magnitudes give stronger suppression; 100 dB or more
 disables the limit (the default). Pass finite values and call the setter between
@@ -60,7 +65,7 @@ silence. The dry delay line and attenuation envelope advance on every call,
 including while asleep, so the algorithmic delay never changes.
 
 When nonzero input and enabled attenuation resume, model state is rebuilt from
-new input over 30 ms, with delayed dry audio returned during warm-up. Enhancement
+new input over one algorithmic delay, with delayed dry audio returned during warm-up. Enhancement
 then fades in over 20 ms. Recurrent history is intentionally discarded on sleep;
 resumed enhancement is not identical to uninterrupted inference. No extra audio
 latency is introduced. The reported local SNR is -15 dB while inference is skipped.
