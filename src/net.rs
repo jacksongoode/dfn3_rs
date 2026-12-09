@@ -74,10 +74,7 @@ impl Weights {
             enc_gru: r.gru(H),
             enc_out: r.grouped(16, H / 16, 32),
             lsnr: (r.take(512), r.take(1)),
-            erb_in: {
-                r.decoder = true;
-                r.grouped(16, 32, H / 16)
-            },
+            erb_in: r.grouped(16, 32, H / 16),
             erb_gru: [r.gru(H), r.gru(H)],
             erb_out: r.grouped(16, H / 16, 32),
             // Only convt3 is a plain convolution; convt2 and convt1 are transposed 1x3.

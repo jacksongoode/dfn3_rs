@@ -4,11 +4,11 @@ This fork is based on [upstream 0.1.2](https://github.com/TanixLu/dfn3_rs/tree/d
 
 A standalone Rust library for streaming speech enhancement, derived from
 [DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet) and optimized for
-48 kHz mono audio. The embedded model uses FP32 encoder matrices and FP16 decoder
-matrices with FP32 computation, recurrent state, normalization, biases, and DSP.
+48 kHz mono audio. The embedded model uses FP16 matrices with FP32 computation,
+recurrent state, normalization, biases, and DSP.
 
 - 480 samples per frame (10 ms); algorithmic delay is 1,440 samples (30 ms).
-- Shared, 64-byte-aligned weights: 5,260,224 bytes.
+- Shared, 64-byte-aligned weights: 4,301,760 bytes.
 - AVX2/FMA/F16C kernels on supported x86-64 CPUs, with a scalar fallback.
 - Construction allocates. Processing, parameter updates, and reset perform no
   heap allocations, locks, or file I/O.
@@ -42,7 +42,7 @@ On Windows, the embedded weights are stored in the read-only `.dfn3` PE section.
 The `low-latency` feature selects upstream's DeepFilterNet3 low-latency export
 instead: no model lookahead, so the algorithmic delay is 480 samples (10 ms).
 Its network is larger (512-wide GRUs, three DF decoder layers) and its weights
-are 22,986,176 bytes. `WEIGHTS_SIZE` and the embedded blob follow the feature.
+are 19,537,344 bytes. `WEIGHTS_SIZE` and the embedded blob follow the feature.
 
 `set_attenuation_limit(db)` is the runtime `atten-lim-db` control. Zero gives
 delayed dry audio; larger magnitudes give stronger suppression; 100 dB or more

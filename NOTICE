@@ -8,12 +8,12 @@ Upstream model archives: models/DeepFilterNet3_onnx.tar.gz,
 models/DeepFilterNet3_ll_onnx.tar.gz (low-latency)
 
 weights/dfn3.bin contains reordered and padded matrices and folded convolution
-weights. Encoder matrices are FP32; decoder matrices are IEEE binary16. Biases
-and convolution taps remain FP32. SHA256:
-6f6148765e2ded639370d7ee6b4e6a39989c7900986461ac0cd826459904cd4e
+weights. Matrices are IEEE binary16; biases and convolution taps remain FP32.
+SHA256:
+14b18c10aee7678dc2c715870afe0c626cba90763262e3e814e32a493fd6b3bc
 
 weights/dfn3_ll.bin packs the low-latency archive the same way. SHA256:
-792104ebcd7b3fab7d9595fa519057ebf5348effb8e4f32f552acec9470b3f62
+cebd8db3525d8a234df04dfaf3455655802df1aa3fc9470ca60422486bb6ed3e
 
 DeepFilterNet code and model weights are MIT OR Apache-2.0. Original license
 texts are included in LICENSE-MIT and LICENSE-APACHE. This is an independent

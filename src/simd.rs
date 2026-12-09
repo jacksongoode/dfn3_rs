@@ -3,7 +3,7 @@
 //! Other CPUs use the scalar path.
 
 use crate::net::H;
-use crate::weights::{Data, Mat};
+use crate::weights::{Mat, expand};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Simd {
@@ -75,53 +75,30 @@ impl Simd {
         assert!(m == 1 || m == 2 || (m > 0 && m.is_multiple_of(4)));
         assert!(a.len() >= (m - 1) * lda + w.k && out.len() >= (m - 1) * ldo + w.n - (16 - WRITE));
         assert!(w.w.len() == w.k * w.n && bias.is_none_or(|b| b.len() >= w.n));
-        macro_rules! run {
-            ($weights:expr, $expand:expr, $half:literal) => {{
-                let weights = $weights;
-                #[cfg(target_arch = "x86_64")]
-                if self.avx2 {
-                    // SAFETY: CPU support checked at construction; bounds asserted above.
-                    return unsafe {
-                        x86::gemm::<$half, WRITE>(
-                            m,
-                            a,
-                            lda,
-                            w.k,
-                            w.n,
-                            weights.as_ptr().cast(),
-                            bias,
-                            acc,
-                            relu,
-                            out,
-                            ldo,
-                        )
-                    };
-                }
-                // The packed weights for sixteen output columns are adjacent at each input.
-                for r in 0..m {
-                    for (tile, packed) in weights.chunks_exact(w.k * 16).enumerate() {
-                        let mut sums = [0.0; 16];
-                        for (&input, row) in
-                            a[r * lda..][..w.k].iter().zip(packed.as_chunks::<16>().0)
-                        {
-                            for (sum, &weight) in sums.iter_mut().zip(row) {
-                                *sum += input * $expand(weight);
-                            }
-                        }
-                        let start = tile * 16;
-                        for (i, mut sum) in sums.into_iter().take(WRITE).enumerate() {
-                            let n = start + i;
-                            let o = &mut out[r * ldo + n];
-                            sum += bias.map_or(0.0, |b| b[n]) + if acc { *o } else { 0.0 };
-                            *o = if relu { sum.max(0.0) } else { sum };
-                        }
+        #[cfg(target_arch = "x86_64")]
+        if self.avx2 {
+            // SAFETY: CPU support checked at construction; bounds asserted above.
+            return unsafe {
+                x86::gemm::<WRITE>(m, a, lda, w.k, w.n, w.w.as_ptr(), bias, acc, relu, out, ldo)
+            };
+        }
+        // The packed weights for sixteen output columns are adjacent at each input.
+        for r in 0..m {
+            for (tile, packed) in w.w.chunks_exact(w.k * 16).enumerate() {
+                let mut sums = [0.0; 16];
+                for (&input, row) in a[r * lda..][..w.k].iter().zip(packed.as_chunks::<16>().0) {
+                    for (sum, &weight) in sums.iter_mut().zip(row) {
+                        *sum += input * expand(weight);
                     }
                 }
-            }};
-        }
-        match w.w {
-            Data::F32(weights) => run!(weights, std::convert::identity, false),
-            Data::F16(weights) => run!(weights, crate::weights::expand, true),
+                let start = tile * 16;
+                for (i, mut sum) in sums.into_iter().take(WRITE).enumerate() {
+                    let n = start + i;
+                    let o = &mut out[r * ldo + n];
+                    sum += bias.map_or(0.0, |b| b[n]) + if acc { *o } else { 0.0 };
+                    *o = if relu { sum.max(0.0) } else { sum };
+                }
+            }
         }
     }
 
@@ -164,11 +141,11 @@ mod x86 {
     /// One register tile: `R` rows x `T` 16-column tiles (R * T * 2 <= 8 accumulators).
     #[target_feature(enable = "avx2,fma,f16c")]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn tile<const R: usize, const T: usize, const HALF: bool, const WRITE: usize>(
+    unsafe fn tile<const R: usize, const T: usize, const WRITE: usize>(
         k: usize,
         a: *const f32,
         lda: usize,
-        w: *const u8,
+        w: *const u16,
         bias: *const f32,
         acc: bool,
         relu: bool,
@@ -179,15 +156,11 @@ mod x86 {
             let mut sum = [[[_mm256_setzero_ps(); 2]; T]; R];
             for i in 0..k {
                 for t in 0..T {
-                    let p = w.add((t * k + i) * 16 * if HALF { 2 } else { 4 });
-                    let v = if HALF {
-                        [
-                            _mm256_cvtph_ps(_mm_load_si128(p.cast())),
-                            _mm256_cvtph_ps(_mm_load_si128(p.add(16).cast())),
-                        ]
-                    } else {
-                        [_mm256_load_ps(p.cast()), _mm256_load_ps(p.add(32).cast())]
-                    };
+                    let p = w.add((t * k + i) * 16);
+                    let v = [
+                        _mm256_cvtph_ps(_mm_load_si128(p.cast())),
+                        _mm256_cvtph_ps(_mm_load_si128(p.add(8).cast())),
+                    ];
                     for (r, row) in sum.iter_mut().enumerate() {
                         let x = _mm256_set1_ps(*a.add(r * lda + i));
                         row[t][0] = _mm256_fmadd_ps(x, v[0], row[t][0]);
@@ -226,13 +199,13 @@ mod x86 {
 
     #[target_feature(enable = "avx2,fma,f16c")]
     #[allow(clippy::too_many_arguments)]
-    pub(super) unsafe fn gemm<const HALF: bool, const WRITE: usize>(
+    pub(super) unsafe fn gemm<const WRITE: usize>(
         m: usize,
         a: &[f32],
         lda: usize,
         k: usize,
         n: usize,
-        wp: *const u8,
+        wp: *const u16,
         bias: Option<&[f32]>,
         acc: bool,
         relu: bool,
@@ -240,18 +213,17 @@ mod x86 {
         ldo: usize,
     ) {
         let tiles = n / 16;
-        let bytes = if HALF { 2 } else { 4 };
         let (a, o) = (a.as_ptr(), out.as_mut_ptr());
         let bias = |t: usize| bias.map_or(std::ptr::null(), |b| b[t * 16..].as_ptr());
         unsafe {
             if m == 1 {
                 let mut t = 0;
                 while t + 4 <= tiles {
-                    tile::<1, 4, HALF, WRITE>(
+                    tile::<1, 4, WRITE>(
                         k,
                         a,
                         0,
-                        wp.add(t * k * 16 * bytes),
+                        wp.add(t * k * 16),
                         bias(t),
                         acc,
                         relu,
@@ -261,11 +233,11 @@ mod x86 {
                     t += 4;
                 }
                 while t + 2 <= tiles {
-                    tile::<1, 2, HALF, WRITE>(
+                    tile::<1, 2, WRITE>(
                         k,
                         a,
                         0,
-                        wp.add(t * k * 16 * bytes),
+                        wp.add(t * k * 16),
                         bias(t),
                         acc,
                         relu,
@@ -275,11 +247,11 @@ mod x86 {
                     t += 2;
                 }
                 if t < tiles {
-                    tile::<1, 1, HALF, WRITE>(
+                    tile::<1, 1, WRITE>(
                         k,
                         a,
                         0,
-                        wp.add(t * k * 16 * bytes),
+                        wp.add(t * k * 16),
                         bias(t),
                         acc,
                         relu,
@@ -289,42 +261,22 @@ mod x86 {
                 }
             } else if m == 2 {
                 for t in (0..tiles).step_by(2) {
-                    let w = wp.add(t * k * 16 * bytes);
+                    let w = wp.add(t * k * 16);
                     if t + 1 < tiles {
-                        tile::<2, 2, HALF, WRITE>(
-                            k,
-                            a,
-                            lda,
-                            w,
-                            bias(t),
-                            acc,
-                            relu,
-                            o.add(t * 16),
-                            ldo,
-                        );
+                        tile::<2, 2, WRITE>(k, a, lda, w, bias(t), acc, relu, o.add(t * 16), ldo);
                     } else {
-                        tile::<2, 1, HALF, WRITE>(
-                            k,
-                            a,
-                            lda,
-                            w,
-                            bias(t),
-                            acc,
-                            relu,
-                            o.add(t * 16),
-                            ldo,
-                        );
+                        tile::<2, 1, WRITE>(k, a, lda, w, bias(t), acc, relu, o.add(t * 16), ldo);
                     }
                 }
             } else {
                 for t in 0..tiles {
                     for r in (0..m).step_by(4) {
                         let (a, o) = (a.add(r * lda), o.add(r * ldo + t * 16));
-                        tile::<4, 1, HALF, WRITE>(
+                        tile::<4, 1, WRITE>(
                             k,
                             a,
                             lda,
-                            wp.add(t * k * 16 * bytes),
+                            wp.add(t * k * 16),
                             bias(t),
                             acc,
                             relu,
@@ -420,34 +372,28 @@ mod tests {
         #[repr(align(64))]
         struct Aligned<T>(T);
         const K: usize = 12;
-        let fp32 = &Box::leak(Box::new(Aligned(std::array::from_fn::<_, { K * 16 }, _>(
-            |i| (i as f32 * 0.11).sin(),
-        ))))
-        .0;
-        let fp16 = &Box::leak(Box::new(Aligned(std::array::from_fn::<_, { K * 16 }, _>(
+        let w = &Box::leak(Box::new(Aligned(std::array::from_fn::<_, { K * 16 }, _>(
             |i| 0x3000 + (i as u16 % 0x100),
         ))))
         .0;
         let input = std::array::from_fn::<_, { K * 8 }, _>(|i| (i as f32 * 0.087).cos());
-        for w in [Data::F32(fp32), Data::F16(fp16)] {
-            let matrix = Mat { k: K, n: 16, w };
-            for kernel in [Simd { avx2: false }, Simd::new()] {
-                let mut padded = [0.37; 8 * 16];
-                let mut compact = [[0.37; 10]; 10];
-                for _ in 0..3 {
-                    kernel.gemm(8, &input, K, &matrix, None, true, false, &mut padded, 16);
-                    kernel.accumulate_fir(&input, &matrix, &mut compact[1..9]);
-                }
-                assert_eq!(compact[0], [0.37; 10]);
-                assert_eq!(compact[9], [0.37; 10]);
-                for (a, b) in padded.chunks_exact(16).zip(&compact[1..9]) {
-                    assert!(
-                        a[..10]
-                            .iter()
-                            .zip(b)
-                            .all(|(x, y)| x.to_bits() == y.to_bits())
-                    );
-                }
+        let matrix = Mat { k: K, n: 16, w };
+        for kernel in [Simd { avx2: false }, Simd::new()] {
+            let mut padded = [0.37; 8 * 16];
+            let mut compact = [[0.37; 10]; 10];
+            for _ in 0..3 {
+                kernel.gemm(8, &input, K, &matrix, None, true, false, &mut padded, 16);
+                kernel.accumulate_fir(&input, &matrix, &mut compact[1..9]);
+            }
+            assert_eq!(compact[0], [0.37; 10]);
+            assert_eq!(compact[9], [0.37; 10]);
+            for (a, b) in padded.chunks_exact(16).zip(&compact[1..9]) {
+                assert!(
+                    a[..10]
+                        .iter()
+                        .zip(b)
+                        .all(|(x, y)| x.to_bits() == y.to_bits())
+                );
             }
         }
     }
@@ -456,43 +402,31 @@ mod tests {
     fn portable_tiles_match_scalar_columns_with_padded_rows() {
         const K: usize = 13;
         const N: usize = 32;
-        let fp32 = Box::leak(Box::new(std::array::from_fn::<_, { K * N }, _>(|i| {
-            ((i % 29) as f32 - 13.) * 0.0625
-        })));
-        let fp16 = Box::leak(Box::new(std::array::from_fn::<_, { K * N }, _>(|i| {
+        let data = Box::leak(Box::new(std::array::from_fn::<_, { K * N }, _>(|i| {
             ((i * 97) % 0x7400) as u16 | if i % 5 == 0 { 0x8000 } else { 0 }
         })));
         let a = std::array::from_fn::<_, 64, _>(|i| (i as f32 * 0.13).sin());
         let bias = std::array::from_fn::<_, N, _>(|i| i as f32 * -0.05);
-        for data in [Data::F32(fp32), Data::F16(fp16)] {
-            let w = Mat {
-                k: K,
-                n: N,
-                w: data,
-            };
-            for (rows, bias, acc, relu) in
-                [(1, None, false, true), (4, Some(&bias[..]), true, false)]
-            {
-                let mut output = [0.25; 140];
-                let mut expected = output;
-                for r in 0..rows {
-                    for n in 0..N {
-                        let mut sum = 0.;
-                        for k in 0..K {
-                            let offset = (n / 16 * K + k) * 16 + n % 16;
-                            let weight = match data {
-                                Data::F32(s) => s[offset],
-                                Data::F16(s) => crate::weights::expand(s[offset]),
-                            };
-                            sum += a[r * 16 + k] * weight;
-                        }
-                        sum += bias.map_or(0., |b| b[n]) + if acc { 0.25 } else { 0. };
-                        expected[r * 35 + n] = if relu { sum.max(0.) } else { sum };
+        let w = Mat {
+            k: K,
+            n: N,
+            w: data,
+        };
+        for (rows, bias, acc, relu) in [(1, None, false, true), (4, Some(&bias[..]), true, false)] {
+            let mut output = [0.25; 140];
+            let mut expected = output;
+            for r in 0..rows {
+                for n in 0..N {
+                    let mut sum = 0.;
+                    for k in 0..K {
+                        sum += a[r * 16 + k] * expand(data[(n / 16 * K + k) * 16 + n % 16]);
                     }
+                    sum += bias.map_or(0., |b| b[n]) + if acc { 0.25 } else { 0. };
+                    expected[r * 35 + n] = if relu { sum.max(0.) } else { sum };
                 }
-                Simd { avx2: false }.gemm(rows, &a, 16, &w, bias, acc, relu, &mut output, 35);
-                assert_eq!(output, expected);
             }
+            Simd { avx2: false }.gemm(rows, &a, 16, &w, bias, acc, relu, &mut output, 35);
+            assert_eq!(output, expected);
         }
     }
 }

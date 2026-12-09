@@ -1,4 +1,4 @@
-//! Shared DFN3 weights: FP32 encoder and FP16 decoder matrices.
+//! Shared DFN3 weights: FP16 matrices, FP32 biases and convolution taps.
 
 #[cfg(not(target_endian = "little"))]
 compile_error!("dfn3_rs weights require little-endian storage");
@@ -7,9 +7,9 @@ use crate::net::H;
 
 /// Size of the packed model, including tensor alignment padding.
 pub const WEIGHTS_SIZE: usize = if cfg!(feature = "low-latency") {
-    22_986_176
+    19_537_344
 } else {
-    5_260_224
+    4_301_760
 };
 
 #[cfg(all(feature = "embedded-model", not(feature = "low-latency")))]
@@ -72,28 +72,6 @@ impl std::fmt::Display for ModelError {
 
 impl std::error::Error for ModelError {}
 
-#[derive(Clone, Copy)]
-pub(crate) enum Data {
-    F32(&'static [f32]),
-    F16(&'static [u16]),
-}
-
-impl Data {
-    pub fn len(self) -> usize {
-        match self {
-            Self::F32(w) => w.len(),
-            Self::F16(w) => w.len(),
-        }
-    }
-
-    fn slice(self, start: usize, len: usize) -> Self {
-        match self {
-            Self::F32(w) => Self::F32(&w[start..][..len]),
-            Self::F16(w) => Self::F16(&w[start..][..len]),
-        }
-    }
-}
-
 pub(crate) fn expand(w: u16) -> f32 {
     let magnitude = u32::from(w & 0x7fff);
     let normal = (magnitude << 13) + (112 << 23);
@@ -115,7 +93,7 @@ pub(crate) fn expand(w: u16) -> f32 {
 pub(crate) struct Mat {
     pub k: usize,
     pub n: usize,
-    pub w: Data,
+    pub w: &'static [u16],
 }
 
 /// `groups` independent matrices stored back to back (block-diagonal linear).
@@ -129,7 +107,7 @@ impl Grouped {
     pub fn group(&self, g: usize) -> Mat {
         let len = self.mat.k * self.mat.n;
         Mat {
-            w: self.mat.w.slice(g * len, len),
+            w: &self.mat.w[g * len..][..len],
             ..self.mat
         }
     }
@@ -146,15 +124,11 @@ pub(crate) struct Gru {
 /// Sequential reader; every tensor starts on a 64-byte boundary.
 pub(crate) struct Reader {
     bytes: &'static [u8],
-    pub decoder: bool,
 }
 
 impl Reader {
     pub fn new(model: Model) -> Self {
-        Self {
-            bytes: model.bytes,
-            decoder: false,
-        }
+        Self { bytes: model.bytes }
     }
 
     fn tensor<T>(&mut self, len: usize) -> &'static [T] {
@@ -171,25 +145,18 @@ impl Reader {
         self.tensor(len.next_multiple_of(16))
     }
 
-    fn matrix(&mut self, len: usize) -> Data {
-        if self.decoder {
-            return Data::F16(self.tensor(len));
-        }
-        Data::F32(self.tensor(len))
-    }
-
     pub fn mat(&mut self, k: usize, n: usize) -> Mat {
         let n = n.next_multiple_of(16);
         Mat {
             k,
             n,
-            w: self.matrix(k * n),
+            w: self.tensor(k * n),
         }
     }
 
     pub fn grouped(&mut self, groups: usize, k: usize, n: usize) -> Grouped {
         let n = n.next_multiple_of(16);
-        let w = self.matrix(groups * k * n);
+        let w = self.tensor(groups * k * n);
         Grouped {
             groups,
             mat: Mat { k, n, w },
