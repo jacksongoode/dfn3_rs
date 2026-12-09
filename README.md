@@ -3,7 +3,9 @@
 A standalone Rust library for streaming speech enhancement, derived from
 [DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet) and optimized for
 48 kHz mono audio. The embedded model uses FP16 matrices with FP32 computation,
-recurrent state, normalization, biases, and DSP.
+recurrent state, normalization, biases, and DSP. Construction allocates;
+processing, parameter updates, and reset perform no heap allocations, locks, or
+file I/O.
 
 ## Fork history
 
@@ -29,101 +31,101 @@ This is a fork of a fork:
    - Adds `scripts/pack_weights.py`, which regenerates both weight files from
      upstream's ONNX exports.
 
-On one thread of an Intel Core Ultra X7 358H, a 10 ms frame takes 0.15 ms with
-the standard model and 0.59 ms with the low-latency model. Comparisons used
-upstream DeepFilterNet at revision `7b14b89`.
+Comparisons used upstream DeepFilterNet at revision `7b14b89`.
 
 [tanix]: https://github.com/TanixLu/dfn3_rs/tree/d65d0d12227dc8076ee9ac33b4ff52b1c2e7f1bb
 
-## Usage
+## Models
 
-- 480 samples per frame (10 ms); algorithmic delay is 1,440 samples (30 ms), or
-  480 samples (10 ms) with `low-latency`.
-- Shared, 64-byte-aligned weights: 4,301,760 bytes.
-- AVX2/FMA/F16C kernels on supported x86-64 CPUs, with a scalar fallback.
-- Construction allocates. Processing, parameter updates, and reset perform no
-  heap allocations, locks, or file I/O.
+|                       | Standard (default)    | Low-latency           |
+| --------------------- | --------------------- | --------------------- |
+| Cargo feature         |                       | `low-latency`         |
+| Algorithmic delay     | 1,440 samples (30 ms) | 480 samples (10 ms)   |
+| Weights               | 4,301,760 bytes       | 19,537,344 bytes      |
+| Time per 10 ms frame* | 0.15 ms               | 0.59 ms               |
+
+\* One thread of an Intel Core Ultra X7 358H, all stages running.
+
+The feature selects the model at compile time; `ALGORITHM_DELAY`, `WEIGHTS_SIZE`
+and the embedded weights follow it. x86-64 CPUs with AVX2, FMA and F16C use
+SIMD kernels; other CPUs, including Apple silicon, use a portable path.
+
+## Usage
 
 ```rust
 use dfn3_rs::{Denoiser, FRAME_SIZE};
 
-let mut denoiser = Denoiser::new(); // Outside the audio callback.
-let input = [0.0_f32; FRAME_SIZE];  // Finite, normalized 48 kHz mono PCM.
+let mut denoiser = Denoiser::new(); // Allocates: construct outside the audio callback.
+denoiser.set_attenuation_limit(24.0); // Optional: keep some background noise.
+
+// Finite, normalized 48 kHz mono PCM in blocks of FRAME_SIZE (480) samples.
+let input = [0.0_f32; FRAME_SIZE];
 let mut output = [0.0_f32; FRAME_SIZE];
-
-denoiser.set_attenuation_limit(12.0);
-denoiser.process(&input, &mut output);
-
-// Adjust strength between frames using the same model instance.
-denoiser.set_attenuation_limit_smooth(24.0, std::time::Duration::from_millis(20));
-denoiser.process(&input, &mut output);
+let local_snr_db = denoiser.process(&input, &mut output); // Delayed by ALGORITHM_DELAY.
 ```
 
-The default `embedded-model` feature includes the weights. Disable default
-features to build inference code without them. Use `Model::from_bytes` with
-process-lifetime storage containing exactly `WEIGHTS_SIZE` bytes, aligned to
-64 bytes, then pass the returned model to `Denoiser::with_model`. Validation
-checks size and alignment. The caller supplies weights in this version's packed
-tensor layout. Model handles are cheap, copyable views. Construction does not
-copy the weight bytes. `Denoiser::new`, `Default`, and `Model::embedded` are
-available only with `embedded-model` enabled.
+`process_frame(&mut frame)` works in place. Audio I/O, resampling to 48 kHz,
+buffering into 480-sample frames, channel routing, gain, and limiting are up to
+the caller; output is not clipped. To flush the end of a stream, zero-pad the
+last partial frame and process `ALGORITHM_DELAY / FRAME_SIZE` more zero frames.
+Offline, drop the first `ALGORITHM_DELAY` output samples to compensate the delay.
 
-On Windows, the embedded weights are stored in the read-only `.dfn3` PE section.
+`reset()` starts an unrelated stream and keeps the thresholds and attenuation
+target. Before real-time use, process a few low-level nonzero frames and reset,
+so the first callback does not pay to page in the weights.
 
-The `low-latency` feature selects upstream's DeepFilterNet3 low-latency export
-instead: no model lookahead, so the algorithmic delay is 480 samples (10 ms).
-Its network is larger (512-wide GRUs, three DF decoder layers) and its weights
-are 19,537,344 bytes. `WEIGHTS_SIZE` and the embedded blob follow the feature.
+### Noise reduction strength
 
-`set_attenuation_limit(db)` is the runtime `atten-lim-db` control. Zero gives
-delayed dry audio; larger magnitudes give stronger suppression; 100 dB or more
-disables the limit (the default). Pass finite values and call the setter between
-frames on the processing thread. Updates take effect on the next processing
-call. `set_attenuation_limit_smooth(db, duration)` interpolates the linear mixture
-coefficient once per output sample, not once per 10 ms processing block. Zero
-duration sets immediately; repeated targets do not restart a transition. New
-targets continue from the current coefficient. Both setters require finite dB.
+`set_attenuation_limit(db)` limits how much noise is removed: 0 dB returns the
+delayed input and 100 dB or more removes the limit (the default).
+`set_attenuation_limit_smooth(db, duration)` ramps to a new limit sample by
+sample; repeating the current target does not restart the ramp. Call either
+between frames on the processing thread with finite values. The limit mixes the
+enhanced output with a sample-aligned delayed copy of the input, which matches
+upstream's spectral blend up to FFT rounding.
 
-The library mixes full enhancement with a sample-aligned delayed copy of its
-input, using one IFFT. At fixed strength this is mathematically equivalent to
-the original frequency-domain attenuation blend, up to FFT rounding. At zero dB
-the output is exactly delayed input, including very quiet audio.
+### Stage skipping
 
-Stable zero dB skips FFT and neural processing. Exact digital silence also sleeps
-the model after six processed zero frames drain its analysis, deep-filter taps
-and synthesis overlap. Low-power nonzero audio is never treated as digital
-silence. The dry delay line and attenuation envelope advance on every call,
-including while asleep, so the algorithmic delay never changes.
+`set_thresholds(min, max_erb, max_df)` lets frames skip work based on the
+model's local SNR estimate: below `min` the frame is muted, above `max_erb` it
+passes through, and above `max_df` the deep filter is skipped. The default,
+-15/35/35 dB, never skips because the estimate lies between -15 and 35 dB.
+Upstream tract's -10/30/20 saves CPU but lowers quality (see Fork history).
 
-When nonzero input and enabled attenuation resume, model state is rebuilt from
-new input over one algorithmic delay, with delayed dry audio returned during
-warm-up. Enhancement then fades in over 20 ms. Recurrent history is
-intentionally discarded on sleep; resumed enhancement is not identical to
-uninterrupted inference. No extra audio latency is introduced. The reported
-local SNR is -15 dB while inference is skipped.
+### Silence and bypass
 
-`process_frame(&mut frame)` provides in-place processing. Both processing APIs
-return the local SNR estimate. `reset()` starts an unrelated stream, retains
-thresholds and snaps attenuation to its configured target.
-`set_thresholds(min, max_erb, max_df)` controls stage skipping; defaults are -15,
-35, and 35 dB, which never skip because the local SNR lies between -15 and 35 dB.
-Skipping saves CPU but lowers enhancement quality.
+Exact digital silence puts the model to sleep after six frames, and a 0 dB
+attenuation limit bypasses it; quiet nonzero audio always runs the model. When
+audio resumes, delayed dry audio plays for one algorithmic delay while the model
+warms up, then enhancement fades in over 20 ms. Recurrent state is discarded
+while asleep. The delay never changes, and the reported local SNR is -15 dB
+while the model is skipped.
 
-Audio I/O, resampling, channel routing, gain, limiting, and input buffering belong
-to the caller. Use one instance per independently enhanced channel. Output is
-not clipped. Zero-pad a partial final frame and process
-`ALGORITHM_DELAY / FRAME_SIZE` more zero frames to emit the delayed tail. For
-offline delay compensation, discard the first `ALGORITHM_DELAY` samples and
-retain the original input length.
+### Multiple channels
 
-Build and check with `cargo build --release`, `cargo clippy --all-targets -- -D warnings`,
-and `cargo test --release`. `realfft` is the only direct dependency; FFT plans and
-scratch buffers are allocated during construction. Concurrent instances share immutable
-FFT plans and the window. Each channel retains its own scratch, overlap, and five
-complex deep-filter coefficients per frequency row. Construct, warm up, and reset
-the denoiser before starting real-time processing. To warm all neural stages,
-temporarily set thresholds to -100, 100, 100, process a few low-level nonzero
-frames, reset, and restore the intended thresholds.
+Use one `Denoiser` per channel. `Denoiser::process_pair(&mut left, &mut right,
+&inputs, &mut outputs)` processes two channels with one pass over the weights on
+AVX2 CPUs and otherwise falls back to two `process` calls; the results match
+processing each channel separately. `copy_stream_from(&source)` splits a channel
+off another that has been receiving the same audio, without restarting it.
+
+### External weights
+
+The default `embedded-model` feature compiles the weights in (on Windows, into
+the read-only `.dfn3` PE section). Without it, `Denoiser::new` and
+`Model::embedded` are unavailable: load the file produced by
+`scripts/pack_weights.py` into 64-byte-aligned memory that lives for the rest of
+the process, then pass `Model::from_bytes(bytes)?` to `Denoiser::with_model`.
+`from_bytes` checks the size against `WEIGHTS_SIZE` and the alignment; the model
+is a copyable view that any number of denoisers can share.
+
+## Building
+
+`cargo build --release`, `cargo clippy --all-targets -- -D warnings` and
+`cargo test --release`; add `--features low-latency` for the low-latency model.
+`realfft` is the only dependency.
+
+## License
 
 MIT OR Apache-2.0. See [NOTICE](NOTICE), [LICENSE-MIT](LICENSE-MIT), and
 [LICENSE-APACHE](LICENSE-APACHE) for model provenance and attribution.
