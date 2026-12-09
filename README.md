@@ -1,17 +1,44 @@
 # dfn3_rs
 
-This fork builds on [TanixLu/dfn3_rs 0.1.2](https://github.com/TanixLu/dfn3_rs/tree/d65d0d12227dc8076ee9ac33b4ff52b1c2e7f1bb)
-through [orvia-audio/dfn3_rs](https://github.com/orvia-audio/dfn3_rs), which batches two
-channels per weight read on AVX2, speeds up the portable kernel and trims memory. It fixes
-the ERB decoder's transposed-convolution padding, adds the low-latency model, stores all
-matrices in FP16 and runs every inference stage by default.
-
 A standalone Rust library for streaming speech enhancement, derived from
 [DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet) and optimized for
 48 kHz mono audio. The embedded model uses FP16 matrices with FP32 computation,
 recurrent state, normalization, biases, and DSP.
 
-- 480 samples per frame (10 ms); algorithmic delay is 1,440 samples (30 ms).
+## Fork history
+
+This is a fork of a fork:
+
+1. [TanixLu/dfn3_rs 0.1.2][tanix]: the original allocation-free Rust port of
+   DeepFilterNet3, without tract or ONNX at runtime.
+2. [orvia-audio/dfn3_rs](https://github.com/orvia-audio/dfn3_rs): batches two
+   channels per weight read on AVX2 (`process_pair`), splits identical streams
+   (`copy_stream_from`), speeds up the portable kernel and shares FFT plans and
+   scratch buffers.
+3. This fork:
+   - Fixes the ERB decoder's transposed convolutions, which read the previous
+     frame's activations instead of zero padding. Above 12 kHz the error against
+     upstream's tract pipeline drops from about -30 dB to -80 dB.
+   - Adds upstream's low-latency model behind the `low-latency` feature: 10 ms
+     of delay instead of 30 ms. Its output stays within about -75 dB of tract.
+   - Stores every weight matrix in FP16, making inference 1.13x (standard) and
+     1.2x (low-latency) faster at the same accuracy against tract.
+   - Runs every inference stage by default. The previous -10/30/20 dB thresholds
+     lowered wideband PESQ by 0.6 to 0.8 on average, and by up to 1.2, on
+     upstream's speech mixed with two noise recordings at 0, 10 and 20 dB.
+   - Adds `scripts/pack_weights.py`, which regenerates both weight files from
+     upstream's ONNX exports.
+
+On one thread of an Intel Core Ultra X7 358H, a 10 ms frame takes 0.15 ms with
+the standard model and 0.59 ms with the low-latency model. Comparisons used
+upstream DeepFilterNet at revision `7b14b89`.
+
+[tanix]: https://github.com/TanixLu/dfn3_rs/tree/d65d0d12227dc8076ee9ac33b4ff52b1c2e7f1bb
+
+## Usage
+
+- 480 samples per frame (10 ms); algorithmic delay is 1,440 samples (30 ms), or
+  480 samples (10 ms) with `low-latency`.
 - Shared, 64-byte-aligned weights: 4,301,760 bytes.
 - AVX2/FMA/F16C kernels on supported x86-64 CPUs, with a scalar fallback.
 - Construction allocates. Processing, parameter updates, and reset perform no
