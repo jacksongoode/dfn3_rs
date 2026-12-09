@@ -1,6 +1,10 @@
 # dfn3_rs
 
-This fork is based on [upstream 0.1.2](https://github.com/TanixLu/dfn3_rs/tree/d65d0d12227dc8076ee9ac33b4ff52b1c2e7f1bb). Orvia processes two active channels together on AVX2 CPUs to share model weight reads. It also optimizes the portable matrix kernel, reuses identical channel histories, shares scratch buffers between non-overlapping encoder and decoder stages, and mixes delayed dry audio in blocks. The five-tap deep filter keeps the original low-frequency bins while the full target spectrum is reused for synthesis. The embedded model checksum is recorded in NOTICE.
+This fork builds on [TanixLu/dfn3_rs 0.1.2](https://github.com/TanixLu/dfn3_rs/tree/d65d0d12227dc8076ee9ac33b4ff52b1c2e7f1bb)
+through [orvia-audio/dfn3_rs](https://github.com/orvia-audio/dfn3_rs), which batches two
+channels per weight read on AVX2, speeds up the portable kernel and trims memory. It fixes
+the ERB decoder's transposed-convolution padding, adds the low-latency model, stores all
+matrices in FP16 and runs every inference stage by default.
 
 A standalone Rust library for streaming speech enhancement, derived from
 [DeepFilterNet3](https://github.com/Rikorose/DeepFilterNet) and optimized for
@@ -65,22 +69,25 @@ silence. The dry delay line and attenuation envelope advance on every call,
 including while asleep, so the algorithmic delay never changes.
 
 When nonzero input and enabled attenuation resume, model state is rebuilt from
-new input over one algorithmic delay, with delayed dry audio returned during warm-up. Enhancement
-then fades in over 20 ms. Recurrent history is intentionally discarded on sleep;
-resumed enhancement is not identical to uninterrupted inference. No extra audio
-latency is introduced. The reported local SNR is -15 dB while inference is skipped.
+new input over one algorithmic delay, with delayed dry audio returned during
+warm-up. Enhancement then fades in over 20 ms. Recurrent history is
+intentionally discarded on sleep; resumed enhancement is not identical to
+uninterrupted inference. No extra audio latency is introduced. The reported
+local SNR is -15 dB while inference is skipped.
 
 `process_frame(&mut frame)` provides in-place processing. Both processing APIs
 return the local SNR estimate. `reset()` starts an unrelated stream, retains
-thresholds and snaps attenuation to its configured target. `set_thresholds(min, max_erb, max_df)` controls stage skipping;
-defaults are -15, 35, and 35 dB, which never skip because the local SNR lies between
--15 and 35 dB. Skipping saves CPU but lowers enhancement quality.
+thresholds and snaps attenuation to its configured target.
+`set_thresholds(min, max_erb, max_df)` controls stage skipping; defaults are -15,
+35, and 35 dB, which never skip because the local SNR lies between -15 and 35 dB.
+Skipping saves CPU but lowers enhancement quality.
 
 Audio I/O, resampling, channel routing, gain, limiting, and input buffering belong
 to the caller. Use one instance per independently enhanced channel. Output is
-not clipped. Zero-pad a partial final frame and process `ALGORITHM_DELAY / FRAME_SIZE`
-more zero frames to emit the delayed tail. For offline delay compensation, discard the first
-`ALGORITHM_DELAY` samples and retain the original input length.
+not clipped. Zero-pad a partial final frame and process
+`ALGORITHM_DELAY / FRAME_SIZE` more zero frames to emit the delayed tail. For
+offline delay compensation, discard the first `ALGORITHM_DELAY` samples and
+retain the original input length.
 
 Build and check with `cargo build --release`, `cargo clippy --all-targets -- -D warnings`,
 and `cargo test --release`. `realfft` is the only direct dependency; FFT plans and

@@ -93,10 +93,10 @@ impl Stft {
     pub fn synthesize(&mut self, spec: &mut [Complex32; BINS], output: &mut [f32; HOP]) {
         spec[0].im = 0.0;
         spec[BINS - 1].im = 0.0;
-        let _ = self
-            .plan
+        self.plan
             .inverse
-            .process_with_scratch(spec, &mut self.time, &mut self.scratch);
+            .process_with_scratch(spec, &mut self.time, &mut self.scratch)
+            .expect("fixed-size FFT with real DC and Nyquist bins");
         let (w, t) = (&self.plan.window, &self.time);
         for i in 0..HOP {
             output[i] = t[i] * w[i] + self.synthesis[i];

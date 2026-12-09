@@ -431,7 +431,7 @@ mod tests {
             denoiser.apply_mask(snr);
             if denoiser.needs_deep_filter(snr) {
                 let tap = frame % DF_ORDER;
-                for coefs in denoiser.coefs.chunks_exact_mut(2 * DF_ORDER) {
+                for coefs in denoiser.coefs.as_chunks_mut::<{ 2 * DF_ORDER }>().0 {
                     coefs.fill(0.0);
                     coefs[2 * tap] = 1.0;
                 }

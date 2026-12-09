@@ -387,7 +387,7 @@ mod tests {
             }
             assert_eq!(compact[0], [0.37; 10]);
             assert_eq!(compact[9], [0.37; 10]);
-            for (a, b) in padded.chunks_exact(16).zip(&compact[1..9]) {
+            for (a, b) in padded.as_chunks::<16>().0.iter().zip(&compact[1..9]) {
                 assert!(
                     a[..10]
                         .iter()

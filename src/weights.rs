@@ -136,7 +136,7 @@ impl Reader {
         let (head, rest) = self.bytes.split_at(size.next_multiple_of(64));
         self.bytes = rest;
         // SAFETY: validated tensors start at 64-byte boundaries; T is f32 or u16,
-        // both accept every bit pattern. The exporter writes little-endian data.
+        // both accept every bit pattern. scripts/pack_weights.py writes little-endian data.
         unsafe { std::slice::from_raw_parts(head.as_ptr().cast(), len) }
     }
 
